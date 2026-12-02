@@ -103,6 +103,7 @@ jobs:
         working-directory: uc-windows
         shell: cmd
         run: |
+          if exist build\src rmdir /s /q build\src
           python build.py
 
       - name: Package Output
