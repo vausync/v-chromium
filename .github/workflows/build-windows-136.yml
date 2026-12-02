@@ -1,4 +1,4 @@
-name: Build Windows x64 Chromium 136 (LTSC Ready)
+name: Build Windows x64 Chromium 136
 
 on:
   workflow_dispatch:
@@ -39,19 +39,16 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Merge Fingerprint Patches & Configure LTSC Flags
+      - name: Merge Fingerprint Patches & Configure Build Flags
         shell: pwsh
         run: |
           $fpDir = "$PWD\fingerprint-chromium"
           $ucRoot = "$PWD\uc-windows"
 
-          Write-Host "=== Cau truc thu muc uc-windows ==="
-          Get-ChildItem -Path $ucRoot -Depth 2 | Select-Object FullName
-
-          # Tu dong tim thu muc chua flags.gn trong uc-windows (ho tro ca submodule lan thu muc con)
+          # Tu dong tim thu muc chua flags.gn trong uc-windows
           $flagsFile = Get-ChildItem -Path $ucRoot -Filter "flags.gn" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $flagsFile) {
-              throw "Khong tim thay flags.gn trong uc-windows. Kiem tra danh sach thu muc in ra o tren."
+              throw "Khong tim thay flags.gn trong uc-windows."
           }
 
           $ucCoreDir = $flagsFile.Directory.FullName
@@ -75,18 +72,15 @@ jobs:
               Add-Content -Path $ucSeriesPath -Value $fpSeries
           }
 
-          # Bo sung co bien dich toi uu cho Windows 10 LTSC 2021 va giam thoi gian build
-          $ltscFlags = @(
+          # Bo sung co toi uu thoi gian build cho Windows x64 (giu nguyen cau hinh goc cua uc-windows)
+          $fastBuildFlags = @(
               "",
-              "# --- Windows 10 LTSC 2021 & Fast Build Flags ---",
-              "is_component_build = false",
+              "# --- Fast Build Flags (Windows x64) ---",
               "symbol_level = 0",
               "blink_symbol_level = 0",
-              "enable_nacl = false",
-              "proprietary_codecs = true",
-              "ffmpeg_branding = `"Chrome`""
+              "enable_nacl = false"
           )
-          Add-Content -Path $flagsFile.FullName -Value $ltscFlags
+          Add-Content -Path $flagsFile.FullName -Value $fastBuildFlags
 
       - name: Download Chromium Source & Build
         working-directory: uc-windows
@@ -103,6 +97,6 @@ jobs:
       - name: Upload Windows Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: v-chromium-136.0.7103.113-win10-ltsc-x64
+          name: v-chromium-136.0.7103.113-windows-x64
           path: uc-windows/build/*.zip
           retention-days: 7
