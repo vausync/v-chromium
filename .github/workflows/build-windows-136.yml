@@ -31,6 +31,7 @@ jobs:
         with:
           repository: ungoogled-software/ungoogled-chromium-windows
           ref: 136.0.7103.113-1.1
+          submodules: recursive
           path: uc-windows
 
       - name: Setup Python
@@ -41,22 +42,37 @@ jobs:
       - name: Merge Fingerprint Patches & Configure LTSC Flags
         shell: pwsh
         run: |
-          $ucDir = "$PWD\uc-windows\ungoogled-chromium"
           $fpDir = "$PWD\fingerprint-chromium"
+          $ucRoot = "$PWD\uc-windows"
 
-          if (-not (Test-Path "$ucDir\patches")) {
-              throw "Khong tim thay thu muc $ucDir\patches. Kiem tra lai cau truc tag ungoogled-chromium-windows."
+          Write-Host "=== Cau truc thu muc uc-windows ==="
+          Get-ChildItem -Path $ucRoot -Depth 2 | Select-Object FullName
+
+          # Tu dong tim thu muc chua flags.gn trong uc-windows (ho tro ca submodule lan thu muc con)
+          $flagsFile = Get-ChildItem -Path $ucRoot -Filter "flags.gn" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $flagsFile) {
+              throw "Khong tim thay flags.gn trong uc-windows. Kiem tra danh sach thu muc in ra o tren."
+          }
+
+          $ucCoreDir = $flagsFile.Directory.FullName
+          $ucPatchesDir = Join-Path $ucCoreDir "patches"
+          Write-Host "Da tim thay thu muc loi ungoogled-chromium tai: $ucCoreDir"
+
+          if (-not (Test-Path $ucPatchesDir)) {
+              New-Item -ItemType Directory -Path $ucPatchesDir -Force | Out-Null
           }
 
           # Sao chep toan bo file patch (bao gom thu muc con)
-          Copy-Item -Path "$fpDir\patches\*" -Destination "$ucDir\patches\" -Recurse -Force
+          Copy-Item -Path "$fpDir\patches\*" -Destination $ucPatchesDir -Recurse -Force
 
           # Noi danh sach series va loai bo dong trung lap
-          if (Test-Path "$fpDir\patches\series") {
-              $existingSeries = Get-Content "$ucDir\patches\series"
-              $fpSeries = Get-Content "$fpDir\patches\series" | Where-Object { $_ -and -not $_.StartsWith("#") -and ($existingSeries -notcontains $_) }
-              Add-Content -Path "$ucDir\patches\series" -Value "`n# --- Fingerprint Patches ---"
-              Add-Content -Path "$ucDir\patches\series" -Value $fpSeries
+          $fpSeriesPath = Join-Path $fpDir "patches\series"
+          $ucSeriesPath = Join-Path $ucPatchesDir "series"
+          if (Test-Path $fpSeriesPath) {
+              $existingSeries = if (Test-Path $ucSeriesPath) { Get-Content $ucSeriesPath } else { @() }
+              $fpSeries = Get-Content $fpSeriesPath | Where-Object { $_ -and -not $_.StartsWith("#") -and ($existingSeries -notcontains $_) }
+              Add-Content -Path $ucSeriesPath -Value "`n# --- Fingerprint Patches ---"
+              Add-Content -Path $ucSeriesPath -Value $fpSeries
           }
 
           # Bo sung co bien dich toi uu cho Windows 10 LTSC 2021 va giam thoi gian build
@@ -70,7 +86,7 @@ jobs:
               "proprietary_codecs = true",
               "ffmpeg_branding = `"Chrome`""
           )
-          Add-Content -Path "$ucDir\flags.gn" -Value $ltscFlags
+          Add-Content -Path $flagsFile.FullName -Value $ltscFlags
 
       - name: Download Chromium Source & Build
         working-directory: uc-windows
