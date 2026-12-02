@@ -1,6 +1,7 @@
 name: Create new empty release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - '*'
