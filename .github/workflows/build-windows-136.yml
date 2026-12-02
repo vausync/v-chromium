@@ -1,0 +1,92 @@
+name: Build Windows x64 Chromium 136 (LTSC Ready)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Free Disk Space on Windows Runner
+        shell: pwsh
+        run: |
+          Write-Host "Free space before cleanup:"
+          Get-PSDrive D, C | Select-Object Name, @{N="FreeGB";E={[math]::Round($_.Free/1GB,2)}}
+          Remove-Item -Path "C:\Program Files\dotnet" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "C:\Program Files (x86)\Android" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "C:\hostedtoolcache\windows\Java*" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "C:\hostedtoolcache\windows\go*" -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "Free space after cleanup:"
+          Get-PSDrive D, C | Select-Object Name, @{N="FreeGB";E={[math]::Round($_.Free/1GB,2)}}
+
+      - name: Checkout v-chromium (build-136)
+        uses: actions/checkout@v4
+        with:
+          path: fingerprint-chromium
+
+      - name: Checkout ungoogled-chromium-windows (136.0.7103.113)
+        uses: actions/checkout@v4
+        with:
+          repository: ungoogled-software/ungoogled-chromium-windows
+          ref: 136.0.7103.113-1.1
+          path: uc-windows
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Merge Fingerprint Patches & Configure LTSC Flags
+        shell: pwsh
+        run: |
+          $ucDir = "$PWD\uc-windows\ungoogled-chromium"
+          $fpDir = "$PWD\fingerprint-chromium"
+
+          if (-not (Test-Path "$ucDir\patches")) {
+              throw "Khong tim thay thu muc $ucDir\patches. Kiem tra lai cau truc tag ungoogled-chromium-windows."
+          }
+
+          # Sao chep toan bo file patch (bao gom thu muc con)
+          Copy-Item -Path "$fpDir\patches\*" -Destination "$ucDir\patches\" -Recurse -Force
+
+          # Noi danh sach series va loai bo dong trung lap
+          if (Test-Path "$fpDir\patches\series") {
+              $existingSeries = Get-Content "$ucDir\patches\series"
+              $fpSeries = Get-Content "$fpDir\patches\series" | Where-Object { $_ -and -not $_.StartsWith("#") -and ($existingSeries -notcontains $_) }
+              Add-Content -Path "$ucDir\patches\series" -Value "`n# --- Fingerprint Patches ---"
+              Add-Content -Path "$ucDir\patches\series" -Value $fpSeries
+          }
+
+          # Bo sung co bien dich toi uu cho Windows 10 LTSC 2021 va giam thoi gian build
+          $ltscFlags = @(
+              "",
+              "# --- Windows 10 LTSC 2021 & Fast Build Flags ---",
+              "is_component_build = false",
+              "symbol_level = 0",
+              "blink_symbol_level = 0",
+              "enable_nacl = false",
+              "proprietary_codecs = true",
+              "ffmpeg_branding = `"Chrome`""
+          )
+          Add-Content -Path "$ucDir\flags.gn" -Value $ltscFlags
+
+      - name: Download Chromium Source & Build
+        working-directory: uc-windows
+        shell: cmd
+        run: |
+          python build.py
+
+      - name: Package Output
+        working-directory: uc-windows
+        shell: cmd
+        run: |
+          python package.py
+
+      - name: Upload Windows Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: v-chromium-136.0.7103.113-win10-ltsc-x64
+          path: uc-windows/build/*.zip
+          retention-days: 7
