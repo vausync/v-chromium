@@ -39,13 +39,18 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Install Python Dependencies for depot_tools
+        shell: cmd
+        run: |
+          python -m pip install --upgrade pip
+          pip install httplib2 six requests
+
       - name: Merge Fingerprint Patches & Configure Build Flags
         shell: pwsh
         run: |
           $fpDir = "$PWD\fingerprint-chromium"
           $ucRoot = "$PWD\uc-windows"
 
-          # Tu dong tim thu muc chua flags.gn trong uc-windows
           $flagsFile = Get-ChildItem -Path $ucRoot -Filter "flags.gn" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $flagsFile) {
               throw "Khong tim thay flags.gn trong uc-windows."
@@ -59,10 +64,8 @@ jobs:
               New-Item -ItemType Directory -Path $ucPatchesDir -Force | Out-Null
           }
 
-          # Sao chep toan bo file patch (bao gom thu muc con)
           Copy-Item -Path "$fpDir\patches\*" -Destination $ucPatchesDir -Recurse -Force
 
-          # Noi danh sach series va loai bo dong trung lap
           $fpSeriesPath = Join-Path $fpDir "patches\series"
           $ucSeriesPath = Join-Path $ucPatchesDir "series"
           if (Test-Path $fpSeriesPath) {
@@ -72,7 +75,6 @@ jobs:
               Add-Content -Path $ucSeriesPath -Value $fpSeries
           }
 
-          # Bo sung co toi uu thoi gian build cho Windows x64 (giu nguyen cau hinh goc cua uc-windows)
           $fastBuildFlags = @(
               "",
               "# --- Fast Build Flags (Windows x64) ---",
