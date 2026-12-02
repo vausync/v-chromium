@@ -39,11 +39,14 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Python Dependencies for depot_tools
-        shell: cmd
+      - name: Install Python Dependencies & Export PYTHONPATH
+        shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install httplib2 six requests
+          $sitePackages = python -c "import site; print(site.getsitepackages()[1])"
+          Write-Host "Exporting PYTHONPATH=$sitePackages"
+          "PYTHONPATH=$sitePackages" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Merge Fingerprint Patches & Configure Build Flags
         shell: pwsh
