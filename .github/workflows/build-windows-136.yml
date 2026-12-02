@@ -39,14 +39,26 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Python Dependencies & Export PYTHONPATH
+      - name: Pre-install httplib2 into Python & Staging depot_tools
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install httplib2 six requests
-          $sitePackages = python -c "import site; print(site.getsitepackages()[1])"
-          Write-Host "Exporting PYTHONPATH=$sitePackages"
-          "PYTHONPATH=$sitePackages" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $stagingThirdParty = "$PWD\uc-windows\build\src\uc_staging\depot_tools\third_party"
+          New-Item -ItemType Directory -Path $stagingThirdParty -Force | Out-Null
+          pip install --target="$stagingThirdParty" httplib2 six
+
+          $clonePy = Get-ChildItem -Path "$PWD\uc-windows" -Filter "clone.py" -Recurse | Select-Object -First 1
+          if ($clonePy) {
+              $content = Get-Content $clonePy.FullName -Raw
+              $injectCode = "subprocess.run([sys.executable, '-m', 'pip', 'install', '--target', str(depot_tools_dir / 'third_party'), 'httplib2', 'six'], check=False)`n    "
+              if ($content -match "run\(\[\s*str\(depot_tools_dir") {
+                  $content = $content -replace "(run\(\[\s*str\(depot_tools_dir)", ($injectCode + '$1')
+                  Set-Content -Path $clonePy.FullName -Value $content -Encoding UTF8
+                  Write-Host "Da chen tu dong cai httplib2 vao $($clonePy.FullName)"
+              }
+          }
 
       - name: Merge Fingerprint Patches & Configure Build Flags
         shell: pwsh
