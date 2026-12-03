@@ -129,3 +129,7 @@ extra/fingerprint/016-webgl-readPixels.patch
 extra/fingerprint/017-client-rects-2.patch
 extra/fingerprint/018-timezone.patch
 extra/fingerprint/019-user-agent-2.patch
+
+custom/001-profile-fingerprint-json.patch
+custom/002-webgl-hardware-and-timing.patch
+custom/003-sync-worker-and-multithread-stability.patch
