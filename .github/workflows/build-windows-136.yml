@@ -71,7 +71,7 @@ jobs:
               }
           }
 
-      - name: Merge Fingerprint Patches, Inject JSON Loader & Configure Fast Build
+      - name: Merge Fingerprint Patches, Inject Switches & JSON Loader
         shell: pwsh
         run: |
           $fpDir = "$PWD\fingerprint-chromium"
@@ -101,9 +101,51 @@ jobs:
               Add-Content -Path $ucSeriesPath -Value $fpSeries
           }
 
-          # Tao script Python tu dong bom logic doc fingerprint.json vao chrome_main_delegate.cc
+          # Script Python tu dong bom switches moi va logic doc fingerprint.json theo anchor
           $injectScript = @'
           from pathlib import Path
+
+          sw_cc = Path("build/src/components/ungoogled/ungoogled_switches.cc")
+          if sw_cc.exists():
+              t = sw_cc.read_text(encoding="utf-8")
+              if "kFingerprintGpuTier" not in t:
+                  t = t.replace(
+                      "}  // namespace switches",
+                      'const char kFingerprintGpuTier[] = "fingerprint-gpu-tier";\n'
+                      'const char kFingerprintScreen[] = "fingerprint-screen";\n'
+                      '}  // namespace switches',
+                      1
+                  )
+                  sw_cc.write_text(t, encoding="utf-8")
+                  print("Da chen switches vao ungoogled_switches.cc")
+
+          sw_h = Path("build/src/components/ungoogled/ungoogled_switches.h")
+          if sw_h.exists():
+              t = sw_h.read_text(encoding="utf-8")
+              if "kFingerprintGpuTier" not in t:
+                  t = t.replace(
+                      "extern const char kFingerprintPlatformVersion[];",
+                      "extern const char kFingerprintPlatformVersion[];\n"
+                      "COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuTier[];\n"
+                      "COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintScreen[];",
+                      1
+                  )
+                  sw_h.write_text(t, encoding="utf-8")
+                  print("Da chen switches vao ungoogled_switches.h")
+
+          rph_cc = Path("build/src/content/browser/renderer_host/render_process_host_impl.cc")
+          if rph_cc.exists():
+              t = rph_cc.read_text(encoding="utf-8")
+              if "kFingerprintGpuTier" not in t:
+                  t = t.replace(
+                      "switches::kFingerprintPlatformVersion,",
+                      "switches::kFingerprintPlatformVersion,\n"
+                      "      switches::kFingerprintGpuTier,\n"
+                      "      switches::kFingerprintScreen,",
+                      1
+                  )
+                  rph_cc.write_text(t, encoding="utf-8")
+                  print("Da chen switches vao render_process_host_impl.cc")
 
           delegate_cc = Path("build/src/chrome/app/chrome_main_delegate.cc")
           if delegate_cc.exists():
@@ -208,7 +250,7 @@ jobs:
           '@
           Set-Content -Path "$ucRoot\inject_fp_json.py" -Value $injectScript -Encoding UTF8
 
-          # Moc inject_fp_json.py vao ngay truoc buoc chay gn.exe trong build.py (khong cat ngoac don)
+          # Moc inject_fp_json.py vao ngay truoc buoc chay gn.exe trong build.py
           $buildPy = "$ucRoot\build.py"
           $buildContent = Get-Content $buildPy -Raw
           $buildContent = $buildContent.Replace("_run_build_process('out\\Default\\gn.exe'", "subprocess.run([sys.executable, 'inject_fp_json.py'], check=True)`n    _run_build_process('out\\Default\\gn.exe'")
@@ -242,18 +284,27 @@ jobs:
           if exist build\src rmdir /s /q build\src
           python build.py
 
+      - name: Build Chromedriver & Package Output
+        working-directory: uc-windows
+        shell: cmd
+        env:
+          SCCACHE_DIR: D:\sccache
+          SCCACHE_CACHE_SIZE: 15G
+        run: |
+          if exist build\src\third_party\ninja\ninja.exe (
+            build\src\third_party\ninja\ninja.exe -C build\src\out\Default chromedriver
+          )
+          python package.py
+          if exist build\src\out\Default\chromedriver.exe (
+            powershell -Command "Get-ChildItem -Path build\*.zip | ForEach-Object { Compress-Archive -Path 'build\src\out\Default\chromedriver.exe' -Update -DestinationPath $_.FullName }"
+          )
+
       - name: Save Compilation Cache (Even on Timeout/Failure)
         if: always()
         uses: actions/cache/save@v4
         with:
           path: D:\sccache
           key: win-x64-chromium-136-${{ github.run_id }}
-
-      - name: Package Output
-        working-directory: uc-windows
-        shell: cmd
-        run: |
-          python package.py
 
       - name: Upload Windows Build Artifact
         uses: actions/upload-artifact@v4
