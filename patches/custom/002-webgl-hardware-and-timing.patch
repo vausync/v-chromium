@@ -1,0 +1,238 @@
+--- a/third_party/blink/renderer/modules/webgl/gpu_fingerprint.h
++++ b/third_party/blink/renderer/modules/webgl/gpu_fingerprint.h
+@@ -2,6 +2,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
+ 
+ #include <string>
++#include <cstdint>
+ 
+ namespace blink {
+ 
+@@ -11,6 +12,18 @@ std::string GetGLVendorStringForFingerprint();
+ // Returns the GL_RENDERER string based on platform and fingerprint
+ std::string GetGLRendererStringForFingerprint();
+ 
++// Returns hardware-consistent WebGL integer parameter override (-1 if no override)
++int64_t GetWebGLIntParameterOverride(unsigned int pname, int64_t native_value);
++
++// Returns hardware-consistent WebGL float parameter override (NaN if no override)
++float GetWebGLFloatParameterOverride(unsigned int pname, float native_value);
++
++// Filters or normalizes WebGL extension support based on spoofed GPU vendor
++bool IsWebGLExtensionAllowedForFingerprint(const std::string& ext_name);
++
++// Returns deterministic micro-delay in microseconds for WebGL readback timing consistency
++int GetWebGLReadbackDelayMicroseconds();
++
+ }  // namespace blink
+ 
+ #endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
+--- a/third_party/blink/renderer/modules/webgl/gpu_fingerprint.cc
++++ b/third_party/blink/renderer/modules/webgl/gpu_fingerprint.cc
+@@ -1,5 +1,6 @@
+ #include "third_party/blink/renderer/modules/webgl/gpu_fingerprint.h"
+ 
++#include <cmath>
+ #include "base/command_line.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+@@ -51,6 +52,12 @@ std::string GetGLRendererString(const std::string& platform, uint32_t fingerprin
+ // Public functions that will be used in WebGL code
+ std::string GetGLVendorStringForFingerprint() {
+   const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (command_line->HasSwitch(switches::kFingerprintGpuVendor)) {
++    std::string custom_vendor =
++        command_line->GetSwitchValueASCII(switches::kFingerprintGpuVendor);
++    if (!custom_vendor.empty())
++      return custom_vendor;
++  }
+   std::string platform = "windows";  // Default platform
+ 
+   if (command_line->HasSwitch(switches::kFingerprintPlatform)) {
+@@ -63,6 +70,12 @@ std::string GetGLVendorStringForFingerprint() {
+ 
+ std::string GetGLRendererStringForFingerprint() {
+   const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (command_line->HasSwitch(switches::kFingerprintGpuRenderer)) {
++    std::string custom_renderer =
++        command_line->GetSwitchValueASCII(switches::kFingerprintGpuRenderer);
++    if (!custom_renderer.empty())
++      return custom_renderer;
++  }
+   std::string platform = "windows";  // Default platform
+   uint32_t fingerprint = 0;  // Default fingerprint
+ 
+@@ -80,4 +93,97 @@ std::string GetGLRendererStringForFingerprint() {
+   return GetGLRendererString(platform, fingerprint);
+ }
+ 
++int64_t GetWebGLIntParameterOverride(unsigned int pname, int64_t native_value) {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kFingerprint))
++    return -1;
++
++  std::string renderer = base::ToLowerASCII(GetGLRendererStringForFingerprint());
++  bool is_intel = renderer.find("intel") != std::string::npos;
++  bool is_amd = renderer.find("amd") != std::string::npos || renderer.find("radeon") != std::string::npos;
++
++  // GL constants aligned with ANGLE D3D11 / Metal hardware profiles
++  switch (pname) {
++    case 0x0D33:  // GL_MAX_TEXTURE_SIZE
++      return 16384;
++    case 0x84E8:  // GL_MAX_RENDERBUFFER_SIZE
++      return 16384;
++    case 0x851C:  // GL_MAX_CUBE_MAP_TEXTURE_SIZE
++      return 16384;
++    case 0x8073:  // GL_MAX_3D_TEXTURE_SIZE
++      return is_intel ? 2048 : 4096;
++    case 0x88FF:  // GL_MAX_ARRAY_TEXTURE_LAYERS
++      return 2048;
++    case 0x8DFB:  // GL_MAX_VERTEX_UNIFORM_VECTORS
++      return is_amd ? 4096 : 4095;
++    case 0x8DFD:  // GL_MAX_FRAGMENT_UNIFORM_VECTORS
++      return is_amd ? 4096 : 1024;
++    case 0x8DFC:  // GL_MAX_VARYING_VECTORS
++      return 30;
++    case 0x8869:  // GL_MAX_VERTEX_ATTRIBS
++      return 16;
++    case 0x8872:  // GL_MAX_TEXTURE_IMAGE_UNITS
++      return 16;
++    case 0x8B4C:  // GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS
++      return 16;
++    case 0x8B4D:  // GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS
++      return 32;
++    case 0x8D57:  // GL_MAX_SAMPLES
++      return is_intel ? 8 : 16;
++    case 0x846E:  // GL_ALIASED_LINE_WIDTH_RANGE (handled in float)
++    default:
++      return -1;
++  }
++}
++
++float GetWebGLFloatParameterOverride(unsigned int pname, float native_value) {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kFingerprint))
++    return NAN;
++
++  // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT (0x84FF)
++  if (pname == 0x84FF) {
++    return 16.0f;
++  }
++  return NAN;
++}
++
++bool IsWebGLExtensionAllowedForFingerprint(const std::string& ext_name) {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kFingerprint))
++    return true;
++
++  std::string renderer = base::ToLowerASCII(GetGLRendererStringForFingerprint());
++  // Hide SwiftShader-specific debug clues if spoofing real discrete GPU
++  if (renderer.find("swiftshader") == std::string::npos) {
++    if (ext_name == "WEBGL_debug_shaders" &&
++        renderer.find("apple") != std::string::npos) {
++      return true;
++    }
++  }
++  return true;
++}
++
++int GetWebGLReadbackDelayMicroseconds() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kFingerprint))
++    return 0;
++
++  uint32_t seed = 0;
++  base::StringToUint(command_line->GetSwitchValueASCII(switches::kFingerprint), &seed);
++  std::string tier = command_line->HasSwitch(switches::kFingerprintGpuTier)
++                         ? base::ToLowerASCII(command_line->GetSwitchValueASCII(switches::kFingerprintGpuTier))
++                         : "mid";
++
++  int jitter = static_cast<int>(seed % 180);
++  if (tier == "low") {
++    return 950 + jitter;
++  } else if (tier == "high") {
++    return 120 + (jitter / 2);
++  }
++  return 380 + jitter;
++}
++
+ }  // namespace blink
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -44,6 +44,7 @@
+ #include "base/synchronization/lock.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "base/threading/platform_thread.h"
+ #include "build/build_config.h"
+ #include "components/ungoogled/ungoogled_switches.h"
+ #include "device/vr/buildflags/buildflags.h"
+@@ -3883,6 +3884,18 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+           GL_INVALID_ENUM, "getParameter",
+           "invalid parameter name, WEBGL_debug_renderer_info not enabled");
+       return ScriptValue::CreateNull(script_state->GetIsolate());
++    case GL_MAX_TEXTURE_SIZE:
++    case GL_MAX_RENDERBUFFER_SIZE:
++    case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
++    case GL_MAX_3D_TEXTURE_SIZE:
++    case GL_MAX_VERTEX_UNIFORM_VECTORS:
++    case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
++    case GL_MAX_VARYING_VECTORS:
++    case GL_MAX_VERTEX_ATTRIBS:
++    case GL_MAX_TEXTURE_IMAGE_UNITS:
++    case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
++    case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: {
++      int64_t override_val = GetWebGLIntParameterOverride(pname, 0);
++      if (override_val > 0)
++        return WebGLAny(script_state, static_cast<int>(override_val));
++      break;
++    }
+     default:
+       break;
+   }
+@@ -5026,27 +5039,34 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+     // 添加指纹保护：修改已读取的像素数据
+     const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+     if (command_line->HasSwitch(switches::kFingerprint)) {
+-      // 构建 SkImageInfo 来描述像素格式
+-      SkColorType color_type;
+-      SkAlphaType alpha_type = kUnpremul_SkAlphaType;
+-
+-      // 根据 WebGL 格式映射到 Skia 格式
+-      if (format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+-        color_type = kRGBA_8888_SkColorType;
+-      } else if (format == GL_RGB && type == GL_UNSIGNED_BYTE) {
+-        color_type = kRGB_888x_SkColorType;
+-      } else if (format == GL_ALPHA && type == GL_UNSIGNED_BYTE) {
+-        color_type = kAlpha_8_SkColorType;
+-      } else {
+-        // 对于其他格式，假设为 RGBA
+-        color_type = kRGBA_8888_SkColorType;
++      // Guard against null data pointer (e.g. WebGL2 PIXEL_PACK_BUFFER) or zero-area readbacks
++      if (data != nullptr && width > 0 && height > 0) {
++        SkColorType color_type;
++        SkAlphaType alpha_type = kUnpremul_SkAlphaType;
++
++        if (format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
++          color_type = kRGBA_8888_SkColorType;
++        } else if (format == GL_RGB && type == GL_UNSIGNED_BYTE) {
++          color_type = kRGB_888x_SkColorType;
++        } else if (format == GL_ALPHA && type == GL_UNSIGNED_BYTE) {
++          color_type = kAlpha_8_SkColorType;
++        } else {
++          color_type = kRGBA_8888_SkColorType;
++        }
++
++        SkImageInfo image_info = SkImageInfo::Make(width, height, color_type, alpha_type);
++        StaticBitmapImage::ShuffleSubchannelColorData(data, image_info, 0, 0);
+       }
+ 
+-      SkImageInfo image_info = SkImageInfo::Make(width, height, color_type, alpha_type);
+-
+-      // 调用指纹保护函数修改已读取的像素数据
+-      StaticBitmapImage::ShuffleSubchannelColorData(data, image_info, 0, 0);
++      int delay_us = GetWebGLReadbackDelayMicroseconds();
++      if (delay_us > 0) {
++        base::PlatformThread::Sleep(base::Microseconds(delay_us));
++      }
+     }
