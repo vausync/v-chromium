@@ -776,7 +776,6 @@ jobs:
           if __name__ == "__main__":
               main()
           '@
-          # Strip the 10-space YAML indentation from the here-string before writing
           $cleanPython = ($injectorCode -split "`r?`n" | ForEach-Object {
             if ($_.Length -ge 10 -and $_.Substring(0, 10) -eq "          ") {
               $_.Substring(10)
@@ -789,22 +788,20 @@ jobs:
           $buildPyPath = "uc-windows\build.py"
           $buildPy = Get-Content -Path $buildPyPath -Raw -Encoding UTF8
           if ($buildPy -notmatch "inject_fp_json\.py") {
-            $hookCode = @"
-              import subprocess as _sp
-              from pathlib import Path as _Path
-              _injector_script = _Path(__file__).resolve().parent / 'inject_fp_json.py'
-              _sp.run([sys.executable, str(_injector_script)], check=True)
-              _run_build_process('out\\Default\\gn.exe'
-          "@
-            $cleanHook = ($hookCode -split "`r?`n" | ForEach-Object {
-              if ($_.Length -ge 10 -and $_.Substring(0, 10) -eq "          ") {
-                $_.Substring(10)
-              } else {
-                $_
-              }
-            }) -join "`n"
-            $buildPy = $buildPy -replace "_run_build_process\('out\\\\Default\\\\gn\.exe'", $cleanHook
-            Set-Content -Path $buildPyPath -Value $buildPy -Encoding UTF8
+            $pattern = '(?m)^([ \t]*)_run_build_process\(''out\\\\Default\\\\gn\.exe'''
+            if ($buildPy -match $pattern) {
+              $indent = $Matches[1]
+              $line1 = "${indent}import subprocess as _sp"
+              $line2 = "${indent}from pathlib import Path as _Path"
+              $line3 = "${indent}_injector_script = _Path(__file__).resolve().parent / 'inject_fp_json.py'"
+              $line4 = "${indent}_sp.run([sys.executable, str(_injector_script)], check=True)"
+              $line5 = "${indent}_run_build_process('out\\Default\\gn.exe'"
+              $hookBlock = @($line1, $line2, $line3, $line4, $line5) -join "`n"
+              $buildPy = [regex]::Replace($buildPy, $pattern, { param($m) $hookBlock }, 1)
+              Set-Content -Path $buildPyPath -Value $buildPy -Encoding UTF8
+            } else {
+              throw "Cannot locate _run_build_process('out\\Default\\gn.exe' in build.py"
+            }
           }
 
       - name: 8. Run ungoogled-chromium-windows Build
