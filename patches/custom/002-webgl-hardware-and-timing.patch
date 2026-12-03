@@ -1,3 +1,4 @@
+diff --git a/third_party/blink/renderer/modules/webgl/gpu_fingerprint.h b/third_party/blink/renderer/modules/webgl/gpu_fingerprint.h
 --- a/third_party/blink/renderer/modules/webgl/gpu_fingerprint.h
 +++ b/third_party/blink/renderer/modules/webgl/gpu_fingerprint.h
 @@ -2,6 +2,7 @@
@@ -27,6 +28,7 @@
  }  // namespace blink
  
  #endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
+diff --git a/third_party/blink/renderer/modules/webgl/gpu_fingerprint.cc b/third_party/blink/renderer/modules/webgl/gpu_fingerprint.cc
 --- a/third_party/blink/renderer/modules/webgl/gpu_fingerprint.cc
 +++ b/third_party/blink/renderer/modules/webgl/gpu_fingerprint.cc
 @@ -1,5 +1,6 @@
@@ -75,7 +77,6 @@
 +  bool is_intel = renderer.find("intel") != std::string::npos;
 +  bool is_amd = renderer.find("amd") != std::string::npos || renderer.find("radeon") != std::string::npos;
 +
-+  // GL constants aligned with ANGLE D3D11 / Metal hardware profiles
 +  switch (pname) {
 +    case 0x0D33:  // GL_MAX_TEXTURE_SIZE
 +      return 16384;
@@ -103,7 +104,6 @@
 +      return 32;
 +    case 0x8D57:  // GL_MAX_SAMPLES
 +      return is_intel ? 8 : 16;
-+    case 0x846E:  // GL_ALIASED_LINE_WIDTH_RANGE (handled in float)
 +    default:
 +      return -1;
 +  }
@@ -114,7 +114,6 @@
 +  if (!command_line->HasSwitch(switches::kFingerprint))
 +    return NAN;
 +
-+  // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT (0x84FF)
 +  if (pname == 0x84FF) {
 +    return 16.0f;
 +  }
@@ -126,14 +125,6 @@
 +  if (!command_line->HasSwitch(switches::kFingerprint))
 +    return true;
 +
-+  std::string renderer = base::ToLowerASCII(GetGLRendererStringForFingerprint());
-+  // Hide SwiftShader-specific debug clues if spoofing real discrete GPU
-+  if (renderer.find("swiftshader") == std::string::npos) {
-+    if (ext_name == "WEBGL_debug_shaders" &&
-+        renderer.find("apple") != std::string::npos) {
-+      return true;
-+    }
-+  }
 +  return true;
 +}
 +
@@ -158,6 +149,7 @@
 +}
 +
  }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 @@ -44,6 +44,7 @@
@@ -190,7 +182,7 @@
      default:
        break;
    }
-@@ -5026,27 +5039,34 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+@@ -5026,27 +5039,33 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
      // 添加指纹保护：修改已读取的像素数据
      const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
      if (command_line->HasSwitch(switches::kFingerprint)) {
@@ -208,7 +200,6 @@
 -      } else {
 -        // 对于其他格式，假设为 RGBA
 -        color_type = kRGBA_8888_SkColorType;
-+      // Guard against null data pointer (e.g. WebGL2 PIXEL_PACK_BUFFER) or zero-area readbacks
 +      if (data != nullptr && width > 0 && height > 0) {
 +        SkColorType color_type;
 +        SkAlphaType alpha_type = kUnpremul_SkAlphaType;
