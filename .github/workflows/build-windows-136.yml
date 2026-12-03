@@ -808,6 +808,7 @@ jobs:
         working-directory: uc-windows
         shell: pwsh
         run: |
+          $env:PYTHONPATH = (Resolve-Path ".").Path
           sccache --start-server
           python build.py
           sccache --show-stats
