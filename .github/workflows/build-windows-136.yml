@@ -101,7 +101,7 @@ jobs:
               Add-Content -Path $ucSeriesPath -Value $fpSeries
           }
 
-          # Tao script Python tu dong bom logic doc fingerprint.json vao chrome_main_delegate.cc sau buoc apply_patches
+          # Tao script Python tu dong bom logic doc fingerprint.json vao chrome_main_delegate.cc
           $injectScript = @'
           from pathlib import Path
 
@@ -208,10 +208,10 @@ jobs:
           '@
           Set-Content -Path "$ucRoot\inject_fp_json.py" -Value $injectScript -Encoding UTF8
 
-          # Moc inject_fp_json.py vao ngay sau buoc apply_patches trong build.py
+          # Moc inject_fp_json.py vao ngay truoc buoc chay gn.exe trong build.py (khong cat ngoac don)
           $buildPy = "$ucRoot\build.py"
           $buildContent = Get-Content $buildPy -Raw
-          $buildContent = $buildContent -replace "(patches\.apply_patches\([^\)]+\))", "`$1`n    subprocess.run([sys.executable, 'inject_fp_json.py'], check=True)"
+          $buildContent = $buildContent.Replace("_run_build_process('out\\Default\\gn.exe'", "subprocess.run([sys.executable, 'inject_fp_json.py'], check=True)`n    _run_build_process('out\\Default\\gn.exe'")
           Set-Content -Path $buildPy -Value $buildContent -Encoding UTF8
 
           # Bo sung co toi uu toc do build toi da cho Windows x64 & kich hoat sccache
