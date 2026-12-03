@@ -1,0 +1,162 @@
+--- a/components/ungoogled/ungoogled_switches.cc
++++ b/components/ungoogled/ungoogled_switches.cc
+@@ -39,4 +39,13 @@ const char kFingerprintPlatform[] = "fingerprint-platform";
+ // Specify the operating system version
+ const char kFingerprintPlatformVersion[] = "fingerprint-platform-version";
+ 
++// Specify GPU tier for WebGL parameter & timing consistency (low, mid, high)
++const char kFingerprintGpuTier[] = "fingerprint-gpu-tier";
++
++// Specify screen resolution (e.g. 1920x1080)
++const char kFingerprintScreen[] = "fingerprint-screen";
++
++// Specify timezone ID (e.g. Asia/Ho_Chi_Minh, America/New_York)
++const char kFingerprintTimezone[] = "fingerprint-timezone";
++
+ }  // namespace switches
+--- a/components/ungoogled/ungoogled_switches.h
++++ b/components/ungoogled/ungoogled_switches.h
+@@ -23,6 +23,9 @@ COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuRenderer[];
+ COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintHardwareConcurrency[];
+ COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintPlatform[];
+ COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintPlatformVersion[];
++COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuTier[];
++COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintScreen[];
++COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintTimezone[];
+ }
+ 
+ #endif  // THIRD_PARTY_UNGOOGLED_FINGERPRINTING_SWITCHES_H_
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3424,6 +3424,9 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       switches::kFingerprintHardwareConcurrency,
+       switches::kFingerprintPlatform,
+       switches::kFingerprintPlatformVersion,
++      switches::kFingerprintGpuTier,
++      switches::kFingerprintScreen,
++      switches::kFingerprintTimezone,
+       switches::kForceDeviceScaleFactor,
+       switches::kForceDisplayColorProfile,
+       switches::kForceGpuMemAvailableMb,
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -24,6 +24,9 @@
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/i18n/icu_util.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/rand_util.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -54,6 +57,7 @@
+ #include "components/startup_metric_utils/browser/startup_metric_utils.h"
+ #include "components/tracing/common/tracing_switches.h"
+ #include "components/ungoogled/ungoogled_switches.h"
++#include "third_party/blink/renderer/modules/webgl/gpu_info.h"
+ #include "components/version_info/version_info.h"
+ #include "content/public/app/content_main_runner.h"
+ #include "content/public/browser/browser_main_runner.h"
+@@ -780,6 +784,119 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+ #endif
+ 
++  // Auto-load or generate <user-data-dir>/fingerprint.json for browser process
++  if (command_line && !command_line->HasSwitch(switches::kProcessType)) {
++    base::FilePath user_data_dir =
++        command_line->GetSwitchValuePath(switches::kUserDataDir);
++    if (!user_data_dir.empty()) {
++      if (!base::DirectoryExists(user_data_dir)) {
++        base::CreateDirectory(user_data_dir);
++      }
++      base::FilePath fp_json_path =
++          user_data_dir.Append(FILE_PATH_LITERAL("fingerprint.json"));
++      base::Value::Dict fp_dict;
++      bool loaded = false;
++
++      if (base::PathExists(fp_json_path)) {
++        std::string json_content;
++        if (base::ReadFileToString(fp_json_path, &json_content)) {
++          std::optional<base::Value> parsed = base::JSONReader::Read(json_content);
++          if (parsed && parsed->is_dict()) {
++            fp_dict = std::move(*parsed).TakeDict();
++            loaded = true;
++          }
++        }
++      }
++
++      if (!loaded) {
++        uint32_t seed = static_cast<uint32_t>(base::RandUint64() & 0x7FFFFFFF);
++        if (seed == 0) seed = 104729;
++        const int kCores[] = {4, 6, 8, 12, 16};
++        int cores = kCores[seed % 5];
++        const char* kScreens[] = {"1920x1080", "2560x1440", "1366x768", "1600x900"};
++        const char* screen = kScreens[(seed >> 3) % 4];
++        const char* kTiers[] = {"mid", "high", "high", "mid"};
++        const char* tier = kTiers[(seed >> 5) % 4];
++        const char* kVendors[] = {"Google Inc. (NVIDIA)", "Google Inc. (AMD)", "Google Inc. (Intel)"};
++        const char* kRenderers[] = {
++            "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++            "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002182) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++            "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
++            "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)"
++        };
++        size_t gpu_idx = (seed >> 7) % 4;
++        const char* vendor = (gpu_idx <= 1) ? kVendors[0] : (gpu_idx == 2 ? kVendors[1] : kVendors[2]);
++
++        fp_dict.Set("seed", static_cast<int>(seed));
++        fp_dict.Set("platform", "windows");
++        fp_dict.Set("platformVersion", "15.0.0");
++        fp_dict.Set("brand", "Chrome");
++        fp_dict.Set("brandVersion", "136.0.7103.113");
++        fp_dict.Set("hardwareConcurrency", cores);
++        fp_dict.Set("deviceMemory", cores >= 8 ? 8 : 4);
++        fp_dict.Set("screen", screen);
++        fp_dict.Set("gpuVendor", vendor);
++        fp_dict.Set("gpuRenderer", kRenderers[gpu_idx]);
++        fp_dict.Set("gpuTier", tier);
++        fp_dict.Set("timezone", "Asia/Ho_Chi_Minh");
++        fp_dict.Set("language", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7");
++        fp_dict.Set("webrtcMode", "disable_non_proxied_udp");
++
++        std::string serialized;
++        if (base::JSONWriter::WriteWithOptions(
++                fp_dict, base::JSONWriter::OPTIONS_PRETTY_PRINT, &serialized)) {
++          base::WriteFile(fp_json_path, serialized);
++        }
++      }
++
++      auto apply_int_or_str = [&](const char* key, const char* sw) {
++        if (command_line->HasSwitch(sw)) return;
++        if (const std::string* s = fp_dict.FindString(key)) {
++          if (!s->empty()) command_line->AppendSwitchASCII(sw, *s);
++        } else if (std::optional<int> v = fp_dict.FindInt(key)) {
++          command_line->AppendSwitchASCII(sw, base::NumberToString(*v));
++        }
++      };
++
++      apply_int_or_str("seed", switches::kFingerprint);
++      apply_int_or_str("platform", switches::kFingerprintPlatform);
++      apply_int_or_str("platformVersion", switches::kFingerprintPlatformVersion);
++      apply_int_or_str("brand", switches::kFingerprintBrand);
++      apply_int_or_str("brandVersion", switches::kFingerprintBrandVersion);
++      apply_int_or_str("hardwareConcurrency", switches::kFingerprintHardwareConcurrency);
++      apply_int_or_str("gpuVendor", switches::kFingerprintGpuVendor);
++      apply_int_or_str("gpuRenderer", switches::kFingerprintGpuRenderer);
++      apply_int_or_str("gpuTier", switches::kFingerprintGpuTier);
++      apply_int_or_str("screen", switches::kFingerprintScreen);
++      apply_int_or_str("timezone", switches::kFingerprintTimezone);
++
++      if (const std::string* lang = fp_dict.FindString("language")) {
++        if (!lang->empty() && !command_line->HasSwitch("lang")) {
++          size_t comma = lang->find(',');
++          command_line->AppendSwitchASCII("lang", comma == std::string::npos ? *lang : lang->substr(0, comma));
++        }
++      }
++    }
++  }
++
+   // Only initialize the logger for the browser process. Other processes are
+   // initialized after the zygote fork.
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
