@@ -71,7 +71,7 @@ jobs:
               }
           }
 
-      - name: Merge Fingerprint Patches & Configure Fast Build Flags
+      - name: Merge Fingerprint Patches, Inject JSON Loader & Configure Fast Build
         shell: pwsh
         run: |
           $fpDir = "$PWD\fingerprint-chromium"
@@ -100,6 +100,119 @@ jobs:
               Add-Content -Path $ucSeriesPath -Value "`n# --- Fingerprint Patches ---"
               Add-Content -Path $ucSeriesPath -Value $fpSeries
           }
+
+          # Tao script Python tu dong bom logic doc fingerprint.json vao chrome_main_delegate.cc sau buoc apply_patches
+          $injectScript = @'
+          from pathlib import Path
+
+          delegate_cc = Path("build/src/chrome/app/chrome_main_delegate.cc")
+          if delegate_cc.exists():
+              text = delegate_cc.read_text(encoding="utf-8")
+              if "fingerprint.json" not in text:
+                  inc_target = '#include "components/ungoogled/ungoogled_switches.h"'
+                  inc_add = (
+                      '#include "base/json/json_reader.h"\n'
+                      '#include "base/json/json_writer.h"\n'
+                      '#include "base/rand_util.h"\n'
+                      '#include "base/strings/string_number_conversions.h"\n'
+                      '#include "chrome/common/chrome_switches.h"\n'
+                      '#include "components/ungoogled/ungoogled_switches.h"'
+                  )
+                  if inc_target in text:
+                      text = text.replace(inc_target, inc_add, 1)
+                  else:
+                      text = inc_add + "\n" + text
+
+                  anchor = "base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();"
+                  cpp_block = """base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+            if (command_line && !command_line->HasSwitch("type")) {
+              base::FilePath user_data_dir = command_line->GetSwitchValuePath(switches::kUserDataDir);
+              if (!user_data_dir.empty()) {
+                if (!base::DirectoryExists(user_data_dir)) {
+                  base::CreateDirectory(user_data_dir);
+                }
+                base::FilePath fp_json_path = user_data_dir.Append(FILE_PATH_LITERAL("fingerprint.json"));
+                base::Value::Dict fp_dict;
+                bool loaded = false;
+                if (base::PathExists(fp_json_path)) {
+                  std::string json_content;
+                  if (base::ReadFileToString(fp_json_path, &json_content)) {
+                    std::optional<base::Value> parsed = base::JSONReader::Read(json_content);
+                    if (parsed && parsed->is_dict()) {
+                      fp_dict = std::move(*parsed).TakeDict();
+                      loaded = true;
+                    }
+                  }
+                }
+                if (!loaded) {
+                  uint32_t seed = static_cast<uint32_t>(base::RandUint64() & 0x7FFFFFFF);
+                  if (seed == 0) seed = 104729;
+                  const int kCores[] = {4, 6, 8, 12, 16};
+                  int cores = kCores[seed % 5];
+                  const char* kScreens[] = {"1920x1080", "2560x1440", "1366x768", "1600x900"};
+                  const char* screen = kScreens[(seed >> 3) % 4];
+                  const char* kTiers[] = {"mid", "high", "high", "mid"};
+                  const char* tier = kTiers[(seed >> 5) % 4];
+                  const char* kVendors[] = {"Google Inc. (NVIDIA)", "Google Inc. (AMD)", "Google Inc. (Intel)"};
+                  const char* kRenderers[] = {
+                      "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                      "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002182) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                      "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                      "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+                  };
+                  size_t gpu_idx = (seed >> 7) % 4;
+                  const char* vendor = (gpu_idx <= 1) ? kVendors[0] : (gpu_idx == 2 ? kVendors[1] : kVendors[2]);
+                  fp_dict.Set("seed", static_cast<int>(seed));
+                  fp_dict.Set("platform", "windows");
+                  fp_dict.Set("platformVersion", "15.0.0");
+                  fp_dict.Set("brand", "Chrome");
+                  fp_dict.Set("brandVersion", "136.0.7103.113");
+                  fp_dict.Set("hardwareConcurrency", cores);
+                  fp_dict.Set("deviceMemory", cores >= 8 ? 8 : 4);
+                  fp_dict.Set("screen", screen);
+                  fp_dict.Set("gpuVendor", vendor);
+                  fp_dict.Set("gpuRenderer", kRenderers[gpu_idx]);
+                  fp_dict.Set("gpuTier", tier);
+                  fp_dict.Set("timezone", "Asia/Ho_Chi_Minh");
+                  fp_dict.Set("language", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7");
+                  std::string serialized;
+                  if (base::JSONWriter::WriteWithOptions(fp_dict, base::JSONWriter::OPTIONS_PRETTY_PRINT, &serialized)) {
+                    base::WriteFile(fp_json_path, serialized);
+                  }
+                }
+                auto apply_val = [&](const char* key, const char* sw) {
+                  if (command_line->HasSwitch(sw)) return;
+                  if (const std::string* s = fp_dict.FindString(key)) {
+                    if (!s->empty()) command_line->AppendSwitchASCII(sw, *s);
+                  } else if (std::optional<int> v = fp_dict.FindInt(key)) {
+                    command_line->AppendSwitchASCII(sw, base::NumberToString(*v));
+                  }
+                };
+                apply_val("seed", switches::kFingerprint);
+                apply_val("platform", switches::kFingerprintPlatform);
+                apply_val("platformVersion", switches::kFingerprintPlatformVersion);
+                apply_val("brand", switches::kFingerprintBrand);
+                apply_val("brandVersion", switches::kFingerprintBrandVersion);
+                apply_val("hardwareConcurrency", switches::kFingerprintHardwareConcurrency);
+                apply_val("gpuVendor", switches::kFingerprintGpuVendor);
+                apply_val("gpuRenderer", switches::kFingerprintGpuRenderer);
+                apply_val("gpuTier", switches::kFingerprintGpuTier);
+                apply_val("screen", switches::kFingerprintScreen);
+                apply_val("timezone", switches::kFingerprintTimezone);
+              }
+            }"""
+                  if anchor in text:
+                      text = text.replace(anchor, cpp_block, 1)
+                      delegate_cc.write_text(text, encoding="utf-8")
+                      print("Da chen thanh cong logic fingerprint.json vao chrome_main_delegate.cc")
+          '@
+          Set-Content -Path "$ucRoot\inject_fp_json.py" -Value $injectScript -Encoding UTF8
+
+          # Moc inject_fp_json.py vao ngay sau buoc apply_patches trong build.py
+          $buildPy = "$ucRoot\build.py"
+          $buildContent = Get-Content $buildPy -Raw
+          $buildContent = $buildContent -replace "(patches\.apply_patches\([^\)]+\))", "`$1`n    subprocess.run([sys.executable, 'inject_fp_json.py'], check=True)"
+          Set-Content -Path $buildPy -Value $buildContent -Encoding UTF8
 
           # Bo sung co toi uu toc do build toi da cho Windows x64 & kich hoat sccache
           $fastBuildFlags = @(
