@@ -101,10 +101,10 @@ jobs:
               Add-Content -Path $ucSeriesPath -Value $fpSeries
           }
 
-          # Script Python tu dong bom switches moi va logic doc fingerprint.json theo anchor
           $injectScript = @'
           from pathlib import Path
 
+          # 1. ungoogled_switches.cc
           sw_cc = Path("build/src/components/ungoogled/ungoogled_switches.cc")
           if sw_cc.exists():
               t = sw_cc.read_text(encoding="utf-8")
@@ -119,6 +119,7 @@ jobs:
                   sw_cc.write_text(t, encoding="utf-8")
                   print("Da chen switches vao ungoogled_switches.cc")
 
+          # 2. ungoogled_switches.h
           sw_h = Path("build/src/components/ungoogled/ungoogled_switches.h")
           if sw_h.exists():
               t = sw_h.read_text(encoding="utf-8")
@@ -133,6 +134,7 @@ jobs:
                   sw_h.write_text(t, encoding="utf-8")
                   print("Da chen switches vao ungoogled_switches.h")
 
+          # 3. render_process_host_impl.cc
           rph_cc = Path("build/src/content/browser/renderer_host/render_process_host_impl.cc")
           if rph_cc.exists():
               t = rph_cc.read_text(encoding="utf-8")
@@ -147,6 +149,7 @@ jobs:
                   rph_cc.write_text(t, encoding="utf-8")
                   print("Da chen switches vao render_process_host_impl.cc")
 
+          # 4. chrome_main_delegate.cc
           delegate_cc = Path("build/src/chrome/app/chrome_main_delegate.cc")
           if delegate_cc.exists():
               text = delegate_cc.read_text(encoding="utf-8")
@@ -247,6 +250,60 @@ jobs:
                       text = text.replace(anchor, cpp_block, 1)
                       delegate_cc.write_text(text, encoding="utf-8")
                       print("Da chen thanh cong logic fingerprint.json vao chrome_main_delegate.cc")
+
+          # 5. webgl_rendering_context_base.cc (dong bo tham so WebGL & timing readback)
+          webgl_cc = Path("build/src/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc")
+          if webgl_cc.exists():
+              wt = webgl_cc.read_text(encoding="utf-8")
+              if "GetWebGLIntParameterOverride" not in wt:
+                  wt = wt.replace(
+                      '#include "base/task/single_thread_task_runner.h"',
+                      '#include "base/task/single_thread_task_runner.h"\n#include "base/threading/platform_thread.h"',
+                      1
+                  )
+                  param_anchor = 'return WebGLAny(script_state, String(GetGLVendorStringForFingerprint()));'
+                  param_hook = '''return WebGLAny(script_state, String(GetGLVendorStringForFingerprint()));
+                }
+                SynthesizeGLError(
+                    GL_INVALID_ENUM, "getParameter",
+                    "invalid parameter name, WEBGL_debug_renderer_info not enabled");
+                return ScriptValue::CreateNull(script_state->GetIsolate());
+              case GL_MAX_TEXTURE_SIZE:
+              case GL_MAX_RENDERBUFFER_SIZE:
+              case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
+              case GL_MAX_3D_TEXTURE_SIZE:
+              case GL_MAX_VERTEX_UNIFORM_VECTORS:
+              case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
+              case GL_MAX_VARYING_VECTORS:
+              case GL_MAX_VERTEX_ATTRIBS:
+              case GL_MAX_TEXTURE_IMAGE_UNITS:
+              case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
+              case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: {
+                int64_t override_val = GetWebGLIntParameterOverride(pname, 0);
+                if (override_val > 0)
+                  return WebGLAny(script_state, static_cast<int>(override_val));
+                break;
+              }
+              default:
+                break;
+            }
+            if (false) {'''
+                  if param_anchor in wt:
+                      wt = wt.replace(param_anchor, param_hook, 1)
+
+                  read_anchor = 'StaticBitmapImage::ShuffleSubchannelColorData(data, image_info, 0, 0);'
+                  read_hook = '''if (data != nullptr && width > 0 && height > 0) {
+                  StaticBitmapImage::ShuffleSubchannelColorData(data, image_info, 0, 0);
+                }
+                int delay_us = GetWebGLReadbackDelayMicroseconds();
+                if (delay_us > 0) {
+                  base::PlatformThread::Sleep(base::Microseconds(delay_us));
+                }'''
+                  if read_anchor in wt:
+                      wt = wt.replace(read_anchor, read_hook, 1)
+
+                  webgl_cc.write_text(wt, encoding="utf-8")
+                  print("Da chen thanh cong WebGL parameters & timing vao webgl_rendering_context_base.cc")
           '@
           Set-Content -Path "$ucRoot\inject_fp_json.py" -Value $injectScript -Encoding UTF8
 
