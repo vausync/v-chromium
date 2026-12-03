@@ -91,718 +91,719 @@ jobs:
             Add-Content -Path $ucSeriesFile -Value "fingerprint/$relPatch"
           }
 
-          # Optimize flags.windows.gn for <6h GitHub Actions build with sccache
           $flagsFile = "uc-windows\flags.windows.gn"
-          $extraFlags = @"
-
-# v-chromium build optimizations
-symbol_level = 0
-blink_symbol_level = 0
-v8_symbol_level = 0
-use_thin_lto = false
-chrome_pgo_phase = 0
-enable_nacl = false
-build_dawn_tests = false
-enable_rust = false
-cc_wrapper = "sccache"
-"@
+          $extraFlags = @(
+            "",
+            "# v-chromium build optimizations",
+            "symbol_level = 0",
+            "blink_symbol_level = 0",
+            "v8_symbol_level = 0",
+            "use_thin_lto = false",
+            "chrome_pgo_phase = 0",
+            "enable_nacl = false",
+            "build_dawn_tests = false",
+            "enable_rust = false",
+            'cc_wrapper = "sccache"'
+          )
           Add-Content -Path $flagsFile -Value $extraFlags
 
       - name: 7. Write C++ Antidetect Injector (inject_fp_json.py) & Hook build.py
         shell: pwsh
         run: |
           $injectorCode = @'
-import os
-import re
-import sys
-from pathlib import Path
-
-
-def resolve_chromium_src() -> Path:
-    candidates = [
-        Path.cwd(),
-        Path.cwd() / "build" / "src",
-        Path(__file__).resolve().parent / "build" / "src",
-        Path(__file__).resolve().parent,
-    ]
-    for c in candidates:
-        if (c / "chrome" / "app" / "chrome_main_delegate.cc").exists():
-            return c.resolve()
-    raise FileNotFoundError(
-        f"Cannot locate Chromium src root from cwd={Path.cwd()} or script={Path(__file__).resolve()}"
-    )
-
-
-def insert_once(content: str, marker: str, insertion: str, after: bool = True) -> str:
-    if insertion.strip() in content:
-        return content
-    idx = content.find(marker)
-    if idx == -1:
-        raise RuntimeError(f"Marker not found: {marker}")
-    if after:
-        pos = idx + len(marker)
-        return content[:pos] + insertion + content[pos:]
-    return content[:idx] + insertion + content[idx:]
-
-
-def patch_ungoogled_switches(src: Path):
-    h_path = src / "components" / "ungoogled" / "ungoogled_switches.h"
-    cc_path = src / "components" / "ungoogled" / "ungoogled_switches.cc"
-
-    h_text = h_path.read_text(encoding="utf-8")
-    h_add = """
-COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuVendor[];
-COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuRenderer[];
-COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuTier[];
-"""
-    if "kFingerprintGpuVendor" not in h_text:
-        h_text = insert_once(h_text, "namespace switches {", "\n" + h_add, after=True)
-        h_path.write_text(h_text, encoding="utf-8")
-
-    cc_text = cc_path.read_text(encoding="utf-8")
-    cc_add = """
-const char kFingerprintGpuVendor[] = "fingerprint-gpu-vendor";
-const char kFingerprintGpuRenderer[] = "fingerprint-gpu-renderer";
-const char kFingerprintGpuTier[] = "fingerprint-gpu-tier";
-"""
-    if "kFingerprintGpuVendor" not in cc_text:
-        cc_text = insert_once(cc_text, "namespace switches {", "\n" + cc_add, after=True)
-        cc_path.write_text(cc_text, encoding="utf-8")
-
-
-def patch_render_process_host(src: Path):
-    rph_path = src / "content" / "browser" / "renderer_host" / "render_process_host_impl.cc"
-    text = rph_path.read_text(encoding="utf-8")
-
-    if "kFingerprintGpuVendor" not in text:
-        target = "switches::kFingerprint,"
-        replacement = """switches::kFingerprint,
-      switches::kFingerprintGpuVendor,
-      switches::kFingerprintGpuRenderer,
-      switches::kFingerprintGpuTier,"""
-        if target in text:
-            text = text.replace(target, replacement, 1)
-        else:
-            anchor = "switches::kEnableLogging,"
-            text = insert_once(
-                text,
-                anchor,
-                "\n      switches::kFingerprint,\n      switches::kFingerprintGpuVendor,\n      switches::kFingerprintGpuRenderer,\n      switches::kFingerprintGpuTier,",
-                after=True,
-            )
-        rph_path.write_text(text, encoding="utf-8")
-
-
-def patch_chrome_main_delegate(src: Path):
-    cmd_path = src / "chrome" / "app" / "chrome_main_delegate.cc"
-    text = cmd_path.read_text(encoding="utf-8")
-
-    includes = """
-#include "base/files/file_util.h"
-#include "base/json/json_reader.h"
-#include "base/json/json_writer.h"
-#include "base/path_service.h"
-#include "base/rand_util.h"
-#include "base/strings/string_number_conversions.h"
-#include "base/values.h"
-#include "chrome/common/chrome_paths.h"
-#include "components/ungoogled/ungoogled_switches.h"
-"""
-    if "v_chromium_init_fingerprint_json" not in text:
-        text = insert_once(text, '#include "chrome/app/chrome_main_delegate.h"', includes, after=True)
-
-        helper_fn = """
-namespace {
-void v_chromium_init_fingerprint_json(base::CommandLine* command_line) {
-  if (!command_line || command_line->HasSwitch("type")) {
-    return;
-  }
-  base::FilePath user_data_dir = command_line->GetSwitchValuePath("user-data-dir");
-  if (user_data_dir.empty()) {
-    base::PathService::Get(chrome::DIR_USER_DATA, &user_data_dir);
-  }
-  if (user_data_dir.empty()) {
-    return;
-  }
-  if (!base::DirectoryExists(user_data_dir)) {
-    base::CreateDirectory(user_data_dir);
-  }
-
-  base::FilePath fp_file = user_data_dir.Append(FILE_PATH_LITERAL("fingerprint.json"));
-  base::Value::Dict root;
-  bool loaded = false;
-
-  if (base::PathExists(fp_file)) {
-    std::string raw_json;
-    if (base::ReadFileToString(fp_file, &raw_json)) {
-      auto parsed = base::JSONReader::ReadAndReturnValueWithError(raw_json);
-      if (parsed.has_value() && parsed->is_dict()) {
-        root = std::move(parsed->GetDict());
-        loaded = true;
-      }
-    }
-  }
-
-  if (!loaded) {
-    uint32_t seed = static_cast<uint32_t>(base::RandUint64() & 0x7FFFFFFF);
-    if (seed == 0) seed = 1367103;
-    root.Set("seed", static_cast<int>(seed));
-
-    struct GpuPreset {
-      const char* vendor;
-      const char* renderer;
-      const char* tier;
-    };
-    static constexpr GpuPreset kPresets[] = {
-        {"Google Inc. (NVIDIA)",
-         "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-         "high"},
-        {"Google Inc. (NVIDIA)",
-         "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002182) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-         "mid"},
-        {"Google Inc. (AMD)",
-         "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-         "high"},
-        {"Google Inc. (Intel)",
-         "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-         "low"},
-    };
-    const auto& preset = kPresets[seed % 4];
-    root.Set("gpu_vendor", preset.vendor);
-    root.Set("gpu_renderer", preset.renderer);
-    root.Set("gpu_tier", preset.tier);
-
-    std::string out_json;
-    if (base::JSONWriter::WriteWithOptions(
-            root, base::JSONWriter::OPTIONS_PRETTY_PRINT, &out_json)) {
-      base::WriteFile(fp_file, out_json);
-    }
-  }
-
-  if (auto seed_val = root.FindInt("seed")) {
-    if (!command_line->HasSwitch(switches::kFingerprint)) {
-      command_line->AppendSwitchASCII(switches::kFingerprint,
-                                      base::NumberToString(*seed_val));
-    }
-  }
-  if (const std::string* vendor = root.FindString("gpu_vendor")) {
-    if (!command_line->HasSwitch(switches::kFingerprintGpuVendor)) {
-      command_line->AppendSwitchASCII(switches::kFingerprintGpuVendor, *vendor);
-    }
-  }
-  if (const std::string* renderer = root.FindString("gpu_renderer")) {
-    if (!command_line->HasSwitch(switches::kFingerprintGpuRenderer)) {
-      command_line->AppendSwitchASCII(switches::kFingerprintGpuRenderer, *renderer);
-    }
-  }
-  if (const std::string* tier = root.FindString("gpu_tier")) {
-    if (!command_line->HasSwitch(switches::kFingerprintGpuTier)) {
-      command_line->AppendSwitchASCII(switches::kFingerprintGpuTier, *tier);
-    }
-  }
-}
-}  // namespace
-"""
-        text = insert_once(
-            text,
-            "bool ChromeMainDelegate::BasicStartupComplete(",
-            helper_fn + "\nbool ChromeMainDelegate::BasicStartupComplete(",
-            after=False,
-        )
-        # Remove duplicated signature created by replace/insert
-        text = text.replace(
-            "bool ChromeMainDelegate::BasicStartupComplete(\nbool ChromeMainDelegate::BasicStartupComplete(",
-            "bool ChromeMainDelegate::BasicStartupComplete(",
-            1,
-        )
-
-        # Call v_chromium_init_fingerprint_json inside BasicStartupComplete
-        m = re.search(r"bool ChromeMainDelegate::BasicStartupComplete\([^)]*\)\s*\{", text)
-        if not m:
-            raise RuntimeError("Could not find BasicStartupComplete body")
-        pos = m.end()
-        text = (
-            text[:pos]
-            + "\n  v_chromium_init_fingerprint_json(base::CommandLine::ForCurrentProcess());\n"
-            + text[pos:]
-        )
-        cmd_path.write_text(text, encoding="utf-8")
-
-
-def write_gpu_fingerprint_files(src: Path):
-    webgl_dir = src / "third_party" / "blink" / "renderer" / "modules" / "webgl"
-    h_file = webgl_dir / "gpu_fingerprint.h"
-    cc_file = webgl_dir / "gpu_fingerprint.cc"
-    gn_file = webgl_dir / "BUILD.gn"
-
-    h_code = """#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
-#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
-
-#include <cstdint>
-#include <string>
-#include <vector>
-
-namespace blink {
-
-enum class GpuTier {
-  kLow,
-  kMid,
-  kHigh,
-};
-
-struct WebGLShaderPrecisionSpec {
-  int range_min;
-  int range_max;
-  int precision;
-};
-
-struct WebGLHardwareProfile {
-  uint32_t seed;
-  GpuTier tier;
-  std::string unmasked_vendor;
-  std::string unmasked_renderer;
-
-  int max_texture_size;
-  int max_renderbuffer_size;
-  int max_cube_map_texture_size;
-  int max_3d_texture_size;
-  int max_array_texture_layers;
-  int max_vertex_uniform_vectors;
-  int max_fragment_uniform_vectors;
-  int max_varying_vectors;
-  int max_vertex_attribs;
-  int max_texture_image_units;
-  int max_vertex_texture_image_units;
-  int max_combined_texture_image_units;
-  int max_samples;
-  int max_color_attachments;
-  int max_draw_buffers;
-
-  int max_viewport_dim_x;
-  int max_viewport_dim_y;
-  float aliased_line_width_min;
-  float aliased_line_width_max;
-  float aliased_point_size_min;
-  float aliased_point_size_max;
-  float max_texture_max_anisotropy;
-};
-
-const WebGLHardwareProfile& GetActiveWebGLHardwareProfile();
-bool IsWebGLFingerprintEnabled();
-WebGLShaderPrecisionSpec GetSpoofedShaderPrecision(unsigned int shader_type,
-                                                   unsigned int precision_type);
-std::vector<std::string> FilterSupportedWebGLExtensions(
-    const std::vector<std::string>& raw_extensions);
-void SimulateWebGLRenderDelay(uint32_t work_units, bool is_readback);
-
-}  // namespace blink
-
-#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
-"""
-
-    cc_code = """#include "third_party/blink/renderer/modules/webgl/gpu_fingerprint.h"
-
-#include <algorithm>
-#include <cmath>
-
-#include "base/command_line.h"
-#include "base/strings/string_number_conversions.h"
-#include "base/strings/string_util.h"
-#include "base/threading/platform_thread.h"
-#include "base/time/time.h"
-#include "components/ungoogled/ungoogled_switches.h"
-
-namespace blink {
-
-namespace {
-
-WebGLHardwareProfile BuildHardwareProfileFromCommandLine() {
-  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
-  uint32_t seed = 0;
-  if (cmd && cmd->HasSwitch(switches::kFingerprint)) {
-    uint64_t parsed = 0;
-    if (base::StringToUint64(cmd->GetSwitchValueASCII(switches::kFingerprint), &parsed)) {
-      seed = static_cast<uint32_t>(parsed & 0x7FFFFFFF);
-    }
-  }
-
-  std::string vendor;
-  std::string renderer;
-  std::string tier_str;
-
-  if (cmd) {
-    if (cmd->HasSwitch(switches::kFingerprintGpuVendor)) {
-      vendor = cmd->GetSwitchValueASCII(switches::kFingerprintGpuVendor);
-    }
-    if (cmd->HasSwitch(switches::kFingerprintGpuRenderer)) {
-      renderer = cmd->GetSwitchValueASCII(switches::kFingerprintGpuRenderer);
-    }
-    if (cmd->HasSwitch(switches::kFingerprintGpuTier)) {
-      tier_str = base::ToLowerASCII(cmd->GetSwitchValueASCII(switches::kFingerprintGpuTier));
-    }
-  }
-
-  if (vendor.empty() || renderer.empty()) {
-    switch (seed % 4) {
-      case 0:
-        vendor = "Google Inc. (NVIDIA)";
-        renderer = "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)";
-        if (tier_str.empty()) tier_str = "high";
-        break;
-      case 1:
-        vendor = "Google Inc. (NVIDIA)";
-        renderer = "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002182) Direct3D11 vs_5_0 ps_5_0, D3D11)";
-        if (tier_str.empty()) tier_str = "mid";
-        break;
-      case 2:
-        vendor = "Google Inc. (AMD)";
-        renderer = "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)";
-        if (tier_str.empty()) tier_str = "high";
-        break;
-      default:
-        vendor = "Google Inc. (Intel)";
-        renderer = "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)";
-        if (tier_str.empty()) tier_str = "low";
-        break;
-    }
-  }
-
-  GpuTier tier = GpuTier::kMid;
-  if (tier_str == "low" || renderer.find("Intel") != std::string::npos) {
-    tier = GpuTier::kLow;
-  } else if (tier_str == "high" || renderer.find("RTX") != std::string::npos ||
-             renderer.find("RX 6600") != std::string::npos) {
-    tier = GpuTier::kHigh;
-  }
-
-  WebGLHardwareProfile p{};
-  p.seed = seed;
-  p.tier = tier;
-  p.unmasked_vendor = vendor;
-  p.unmasked_renderer = renderer;
-
-  // Windows ANGLE D3D11 consistent hardware capabilities
-  p.max_texture_size = 16384;
-  p.max_renderbuffer_size = 16384;
-  p.max_cube_map_texture_size = 16384;
-  p.max_3d_texture_size = 2048;
-  p.max_array_texture_layers = 2048;
-  p.max_vertex_uniform_vectors = 4096;
-  p.max_fragment_uniform_vectors = 1024;
-  p.max_varying_vectors = 30;
-  p.max_vertex_attribs = 16;
-  p.max_texture_image_units = 16;
-  p.max_vertex_texture_image_units = 16;
-  p.max_combined_texture_image_units = 32;
-  p.max_samples = (tier == GpuTier::kLow) ? 4 : 8;
-  p.max_color_attachments = 8;
-  p.max_draw_buffers = 8;
-
-  p.max_viewport_dim_x = 32767;
-  p.max_viewport_dim_y = 32767;
-  p.aliased_line_width_min = 1.0f;
-  p.aliased_line_width_max = 1.0f;
-  p.aliased_point_size_min = 1.0f;
-  p.aliased_point_size_max = 1024.0f;
-  p.max_texture_max_anisotropy = 16.0f;
-
-  return p;
-}
-
-}  // namespace
-
-bool IsWebGLFingerprintEnabled() {
-  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
-  return cmd && (cmd->HasSwitch(switches::kFingerprint) ||
-                 cmd->HasSwitch(switches::kFingerprintGpuRenderer));
-}
-
-const WebGLHardwareProfile& GetActiveWebGLHardwareProfile() {
-  static const WebGLHardwareProfile kProfile = BuildHardwareProfileFromCommandLine();
-  return kProfile;
-}
-
-WebGLShaderPrecisionSpec GetSpoofedShaderPrecision(unsigned int shader_type,
-                                                   unsigned int precision_type) {
-  // ANGLE Direct3D11 Shader Model 5.0 precision table
-  // GL_LOW_FLOAT = 0x8DF0, GL_MEDIUM_FLOAT = 0x8DF1, GL_HIGH_FLOAT = 0x8DF2
-  // GL_LOW_INT = 0x8DF3, GL_MEDIUM_INT = 0x8DF4, GL_HIGH_INT = 0x8DF5
-  (void)shader_type;
-  switch (precision_type) {
-    case 0x8DF0:  // LOW_FLOAT
-    case 0x8DF1:  // MEDIUM_FLOAT
-    case 0x8DF2:  // HIGH_FLOAT
-      return {127, 127, 23};
-    case 0x8DF3:  // LOW_INT
-    case 0x8DF4:  // MEDIUM_INT
-    case 0x8DF5:  // HIGH_INT
-      return {31, 30, 0};
-    default:
-      return {127, 127, 23};
-  }
-}
-
-std::vector<std::string> FilterSupportedWebGLExtensions(
-    const std::vector<std::string>& raw_extensions) {
-  std::vector<std::string> out;
-  out.reserve(raw_extensions.size() + 4);
-  bool has_debug_renderer = false;
-  bool has_anisotropy = false;
-
-  for (const auto& ext : raw_extensions) {
-    // Strip software/SwiftShader-specific artifacts if host runs headless
-    if (ext.find("swiftshader") != std::string::npos ||
-        ext.find("MESA") != std::string::npos) {
-      continue;
-    }
-    if (ext == "WEBGL_debug_renderer_info") has_debug_renderer = true;
-    if (ext == "EXT_texture_filter_anisotropic") has_anisotropy = true;
-    out.push_back(ext);
-  }
-
-  if (!has_debug_renderer) {
-    out.push_back("WEBGL_debug_renderer_info");
-  }
-  if (!has_anisotropy) {
-    out.push_back("EXT_texture_filter_anisotropic");
-  }
-  return out;
-}
-
-void SimulateWebGLRenderDelay(uint32_t work_units, bool is_readback) {
-  if (!IsWebGLFingerprintEnabled()) {
-    return;
-  }
-  const auto& profile = GetActiveWebGLHardwareProfile();
-  // Deterministic micro-jitter derived from seed + work_units
-  uint32_t hash = profile.seed ^ (work_units * 2654435761u);
-  uint32_t jitter_us = (hash % 180);
-
-  uint32_t base_us = 0;
-  switch (profile.tier) {
-    case GpuTier::kHigh:
-      base_us = is_readback ? 220 : 45;
-      break;
-    case GpuTier::kMid:
-      base_us = is_readback ? 480 : 110;
-      break;
-    case GpuTier::kLow:
-      base_us = is_readback ? 950 : 260;
-      break;
-  }
-
-  uint32_t scaled_us = std::min<uint32_t>(work_units / 512, 1200);
-  uint32_t total_us = base_us + scaled_us + jitter_us;
-  if (total_us >= 150) {
-    base::PlatformThread::Sleep(base::Microseconds(total_us));
-  }
-}
-
-}  // namespace blink
-"""
-
-    h_file.write_text(h_code, encoding="utf-8")
-    cc_file.write_text(cc_code, encoding="utf-8")
-
-    gn_text = gn_file.read_text(encoding="utf-8")
-    if '"gpu_fingerprint.cc",' not in gn_text:
-        gn_text = insert_once(
-            gn_text,
-            '"webgl_rendering_context_base.cc",',
-            '\n    "gpu_fingerprint.cc",\n    "gpu_fingerprint.h",',
-            after=True,
-        )
-        gn_file.write_text(gn_text, encoding="utf-8")
-
-
-def patch_webgl_rendering_context_base(src: Path):
-    webgl_cc = (
-        src
-        / "third_party"
-        / "blink"
-        / "renderer"
-        / "modules"
-        / "webgl"
-        / "webgl_rendering_context_base.cc"
-    )
-    text = webgl_cc.read_text(encoding="utf-8")
-
-    if '#include "third_party/blink/renderer/modules/webgl/gpu_fingerprint.h"' not in text:
-        text = insert_once(
-            text,
-            '#include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"',
-            '\n#include "third_party/blink/renderer/modules/webgl/gpu_fingerprint.h"',
-            after=True,
-        )
-
-    # 1. Hook getParameter for full hardware constants & UNMASKED_VENDOR/RENDERER (Main Thread + OffscreenCanvas Workers)
-    gp_sig = re.search(
-        r"ScriptValue\s+WebGLRenderingContextBase::getParameter\s*\(\s*ScriptState\*\s+script_state\s*,\s*GLenum\s+pname\s*\)\s*\{",
-        text,
-    )
-    if gp_sig and "GetActiveWebGLHardwareProfile()" not in text:
-        gp_hook = """
-  if (IsWebGLFingerprintEnabled()) {
-    const auto& fp = GetActiveWebGLHardwareProfile();
-    switch (pname) {
-      case 0x9245:  // UNMASKED_VENDOR_WEBGL
-        return WebGLAny(script_state, String::FromUTF8(fp.unmasked_vendor));
-      case 0x9246:  // UNMASKED_RENDERER_WEBGL
-        return WebGLAny(script_state, String::FromUTF8(fp.unmasked_renderer));
-      case GL_MAX_TEXTURE_SIZE:
-        return WebGLAny(script_state, fp.max_texture_size);
-      case GL_MAX_RENDERBUFFER_SIZE:
-        return WebGLAny(script_state, fp.max_renderbuffer_size);
-      case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
-        return WebGLAny(script_state, fp.max_cube_map_texture_size);
-      case 0x8073:  // GL_MAX_3D_TEXTURE_SIZE
-        return WebGLAny(script_state, fp.max_3d_texture_size);
-      case 0x88FF:  // GL_MAX_ARRAY_TEXTURE_LAYERS
-        return WebGLAny(script_state, fp.max_array_texture_layers);
-      case GL_MAX_VERTEX_UNIFORM_VECTORS:
-        return WebGLAny(script_state, fp.max_vertex_uniform_vectors);
-      case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
-        return WebGLAny(script_state, fp.max_fragment_uniform_vectors);
-      case GL_MAX_VARYING_VECTORS:
-        return WebGLAny(script_state, fp.max_varying_vectors);
-      case GL_MAX_VERTEX_ATTRIBS:
-        return WebGLAny(script_state, fp.max_vertex_attribs);
-      case GL_MAX_TEXTURE_IMAGE_UNITS:
-        return WebGLAny(script_state, fp.max_texture_image_units);
-      case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
-        return WebGLAny(script_state, fp.max_vertex_texture_image_units);
-      case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS:
-        return WebGLAny(script_state, fp.max_combined_texture_image_units);
-      case 0x8D57:  // GL_MAX_SAMPLES
-        return WebGLAny(script_state, fp.max_samples);
-      case 0x8CDF:  // GL_MAX_COLOR_ATTACHMENTS
-        return WebGLAny(script_state, fp.max_color_attachments);
-      case 0x8824:  // GL_MAX_DRAW_BUFFERS
-        return WebGLAny(script_state, fp.max_draw_buffers);
-      case 0x84FF:  // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
-        return WebGLAny(script_state, fp.max_texture_max_anisotropy);
-      case GL_MAX_VIEWPORT_DIMS: {
-        int32_t dims[2] = {fp.max_viewport_dim_x, fp.max_viewport_dim_y};
-        return WebGLAny(script_state, DOMInt32Array::Create(dims, 2));
-      }
-      case GL_ALIASED_LINE_WIDTH_RANGE: {
-        float range[2] = {fp.aliased_line_width_min, fp.aliased_line_width_max};
-        return WebGLAny(script_state, DOMFloat32Array::Create(range, 2));
-      }
-      case GL_ALIASED_POINT_SIZE_RANGE: {
-        float range[2] = {fp.aliased_point_size_min, fp.aliased_point_size_max};
-        return WebGLAny(script_state, DOMFloat32Array::Create(range, 2));
-      }
-      default:
-        break;
-    }
-  }
-"""
-        text = text[: gp_sig.end()] + gp_hook + text[gp_sig.end() :]
-
-    # 2. Hook getShaderPrecisionFormat
-    sp_sig = re.search(
-        r"WebGLShaderPrecisionFormat\*\s+WebGLRenderingContextBase::getShaderPrecisionFormat\s*\(\s*GLenum\s+shadertype\s*,\s*GLenum\s+precisiontype\s*\)\s*\{",
-        text,
-    )
-    if sp_sig and "GetSpoofedShaderPrecision(" not in text:
-        sp_hook = """
-  if (IsWebGLFingerprintEnabled() && !isContextLost()) {
-    auto spec = GetSpoofedShaderPrecision(shadertype, precisiontype);
-    return MakeGarbageCollected<WebGLShaderPrecisionFormat>(
-        spec.range_min, spec.range_max, spec.precision);
-  }
-"""
-        text = text[: sp_sig.end()] + sp_hook + text[sp_sig.end() :]
-
-    # 3. Hook getSupportedExtensions to sanitize SwiftShader/MESA leaks
-    ext_sig = re.search(
-        r"std::optional<Vector<String>>\s+WebGLRenderingContextBase::getSupportedExtensions\s*\(\s*\)\s*\{",
-        text,
-    )
-    if ext_sig and "FilterSupportedWebGLExtensions(" not in text:
-        ext_hook = """
-  if (IsWebGLFingerprintEnabled() && !isContextLost()) {
-    Vector<String> result;
-    std::vector<std::string> raw;
-    for (const auto& ext : extensions_) {
-      if (ext->enabled) {
-        raw.push_back(ext->name.Utf8());
-      }
-    }
-    for (const auto& clean_ext : FilterSupportedWebGLExtensions(raw)) {
-      result.push_back(String::FromUTF8(clean_ext));
-    }
-    return result;
-  }
-"""
-        text = text[: ext_sig.end()] + ext_hook + text[ext_sig.end() :]
-
-    # 4. Deterministic GPU tier render timing simulation on drawArrays / drawElements / ReadPixelsHelper
-    da_sig = re.search(
-        r"void\s+WebGLRenderingContextBase::drawArrays\s*\(\s*GLenum\s+mode\s*,\s*GLint\s+first\s*,\s*GLsizei\s+count\s*\)\s*\{",
-        text,
-    )
-    if da_sig and "SimulateWebGLRenderDelay(" not in text:
-        text = (
-            text[: da_sig.end()]
-            + "\n  SimulateWebGLRenderDelay(static_cast<uint32_t>(count > 0 ? count : 1), false);\n"
-            + text[da_sig.end() :]
-        )
-
-    de_sig = re.search(
-        r"void\s+WebGLRenderingContextBase::drawElements\s*\(\s*GLenum\s+mode\s*,\s*GLsizei\s+count\s*,\s*GLenum\s+type\s*,\s*int64_t\s+offset\s*\)\s*\{",
-        text,
-    )
-    if de_sig:
-        text = (
-            text[: de_sig.end()]
-            + "\n  SimulateWebGLRenderDelay(static_cast<uint32_t>(count > 0 ? count : 1), false);\n"
-            + text[de_sig.end() :]
-        )
-
-    rp_sig = re.search(
-        r"void\s+WebGLRenderingContextBase::ReadPixelsHelper\s*\([^)]*\)\s*\{",
-        text,
-    )
-    if rp_sig:
-        text = (
-            text[: rp_sig.end()]
-            + "\n  SimulateWebGLRenderDelay(static_cast<uint32_t>(width * height), true);\n"
-            + text[rp_sig.end() :]
-        )
-
-    webgl_cc.write_text(text, encoding="utf-8")
-
-
-def main():
-    src = resolve_chromium_src()
-    print(f"[inject_fp_json] Chromium source root resolved: {src}")
-    patch_ungoogled_switches(src)
-    patch_render_process_host(src)
-    patch_chrome_main_delegate(src)
-    write_gpu_fingerprint_files(src)
-    patch_webgl_rendering_context_base(src)
-    print("[inject_fp_json] All C++ antidetect patches injected successfully.")
-
-
-if __name__ == "__main__":
-    main()
-'@
-          Set-Content -Path "uc-windows\inject_fp_json.py" -Value $injectorCode -Encoding UTF8
-
-          # Patch uc-windows/build.py using Path(__file__).resolve().parent / 'inject_fp_json.py'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+
+          def resolve_chromium_src() -> Path:
+              candidates = [
+                  Path.cwd(),
+                  Path.cwd() / "build" / "src",
+                  Path(__file__).resolve().parent / "build" / "src",
+                  Path(__file__).resolve().parent,
+              ]
+              for c in candidates:
+                  if (c / "chrome" / "app" / "chrome_main_delegate.cc").exists():
+                      return c.resolve()
+              raise FileNotFoundError(
+                  f"Cannot locate Chromium src root from cwd={Path.cwd()} or script={Path(__file__).resolve()}"
+              )
+
+
+          def insert_once(content: str, marker: str, insertion: str, after: bool = True) -> str:
+              if insertion.strip() in content:
+                  return content
+              idx = content.find(marker)
+              if idx == -1:
+                  raise RuntimeError(f"Marker not found: {marker}")
+              if after:
+                  pos = idx + len(marker)
+                  return content[:pos] + insertion + content[pos:]
+              return content[:idx] + insertion + content[idx:]
+
+
+          def patch_ungoogled_switches(src: Path):
+              h_path = src / "components" / "ungoogled" / "ungoogled_switches.h"
+              cc_path = src / "components" / "ungoogled" / "ungoogled_switches.cc"
+
+              h_text = h_path.read_text(encoding="utf-8")
+              h_add = """
+          COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuVendor[];
+          COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuRenderer[];
+          COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuTier[];
+          """
+              if "kFingerprintGpuVendor" not in h_text:
+                  h_text = insert_once(h_text, "namespace switches {", "\n" + h_add, after=True)
+                  h_path.write_text(h_text, encoding="utf-8")
+
+              cc_text = cc_path.read_text(encoding="utf-8")
+              cc_add = """
+          const char kFingerprintGpuVendor[] = "fingerprint-gpu-vendor";
+          const char kFingerprintGpuRenderer[] = "fingerprint-gpu-renderer";
+          const char kFingerprintGpuTier[] = "fingerprint-gpu-tier";
+          """
+              if "kFingerprintGpuVendor" not in cc_text:
+                  cc_text = insert_once(cc_text, "namespace switches {", "\n" + cc_add, after=True)
+                  cc_path.write_text(cc_text, encoding="utf-8")
+
+
+          def patch_render_process_host(src: Path):
+              rph_path = src / "content" / "browser" / "renderer_host" / "render_process_host_impl.cc"
+              text = rph_path.read_text(encoding="utf-8")
+
+              if "kFingerprintGpuVendor" not in text:
+                  target = "switches::kFingerprint,"
+                  replacement = """switches::kFingerprint,
+                switches::kFingerprintGpuVendor,
+                switches::kFingerprintGpuRenderer,
+                switches::kFingerprintGpuTier,"""
+                  if target in text:
+                      text = text.replace(target, replacement, 1)
+                  else:
+                      anchor = "switches::kEnableLogging,"
+                      text = insert_once(
+                          text,
+                          anchor,
+                          "\n      switches::kFingerprint,\n      switches::kFingerprintGpuVendor,\n      switches::kFingerprintGpuRenderer,\n      switches::kFingerprintGpuTier,",
+                          after=True,
+                      )
+                  rph_path.write_text(text, encoding="utf-8")
+
+
+          def patch_chrome_main_delegate(src: Path):
+              cmd_path = src / "chrome" / "app" / "chrome_main_delegate.cc"
+              text = cmd_path.read_text(encoding="utf-8")
+
+              includes = """
+          #include "base/files/file_util.h"
+          #include "base/json/json_reader.h"
+          #include "base/json/json_writer.h"
+          #include "base/path_service.h"
+          #include "base/rand_util.h"
+          #include "base/strings/string_number_conversions.h"
+          #include "base/values.h"
+          #include "chrome/common/chrome_paths.h"
+          #include "components/ungoogled/ungoogled_switches.h"
+          """
+              if "v_chromium_init_fingerprint_json" not in text:
+                  text = insert_once(text, '#include "chrome/app/chrome_main_delegate.h"', includes, after=True)
+
+                  helper_fn = """
+          namespace {
+          void v_chromium_init_fingerprint_json(base::CommandLine* command_line) {
+            if (!command_line || command_line->HasSwitch("type")) {
+              return;
+            }
+            base::FilePath user_data_dir = command_line->GetSwitchValuePath("user-data-dir");
+            if (user_data_dir.empty()) {
+              base::PathService::Get(chrome::DIR_USER_DATA, &user_data_dir);
+            }
+            if (user_data_dir.empty()) {
+              return;
+            }
+            if (!base::DirectoryExists(user_data_dir)) {
+              base::CreateDirectory(user_data_dir);
+            }
+
+            base::FilePath fp_file = user_data_dir.Append(FILE_PATH_LITERAL("fingerprint.json"));
+            base::Value::Dict root;
+            bool loaded = false;
+
+            if (base::PathExists(fp_file)) {
+              std::string raw_json;
+              if (base::ReadFileToString(fp_file, &raw_json)) {
+                auto parsed = base::JSONReader::ReadAndReturnValueWithError(raw_json);
+                if (parsed.has_value() && parsed->is_dict()) {
+                  root = std::move(parsed->GetDict());
+                  loaded = true;
+                }
+              }
+            }
+
+            if (!loaded) {
+              uint32_t seed = static_cast<uint32_t>(base::RandUint64() & 0x7FFFFFFF);
+              if (seed == 0) seed = 1367103;
+              root.Set("seed", static_cast<int>(seed));
+
+              struct GpuPreset {
+                const char* vendor;
+                const char* renderer;
+                const char* tier;
+              };
+              static constexpr GpuPreset kPresets[] = {
+                  {"Google Inc. (NVIDIA)",
+                   "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                   "high"},
+                  {"Google Inc. (NVIDIA)",
+                   "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002182) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                   "mid"},
+                  {"Google Inc. (AMD)",
+                   "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                   "high"},
+                  {"Google Inc. (Intel)",
+                   "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                   "low"},
+              };
+              const auto& preset = kPresets[seed % 4];
+              root.Set("gpu_vendor", preset.vendor);
+              root.Set("gpu_renderer", preset.renderer);
+              root.Set("gpu_tier", preset.tier);
+
+              std::string out_json;
+              if (base::JSONWriter::WriteWithOptions(
+                      root, base::JSONWriter::OPTIONS_PRETTY_PRINT, &out_json)) {
+                base::WriteFile(fp_file, out_json);
+              }
+            }
+
+            if (auto seed_val = root.FindInt("seed")) {
+              if (!command_line->HasSwitch(switches::kFingerprint)) {
+                command_line->AppendSwitchASCII(switches::kFingerprint,
+                                                base::NumberToString(*seed_val));
+              }
+            }
+            if (const std::string* vendor = root.FindString("gpu_vendor")) {
+              if (!command_line->HasSwitch(switches::kFingerprintGpuVendor)) {
+                command_line->AppendSwitchASCII(switches::kFingerprintGpuVendor, *vendor);
+              }
+            }
+            if (const std::string* renderer = root.FindString("gpu_renderer")) {
+              if (!command_line->HasSwitch(switches::kFingerprintGpuRenderer)) {
+                command_line->AppendSwitchASCII(switches::kFingerprintGpuRenderer, *renderer);
+              }
+            }
+            if (const std::string* tier = root.FindString("gpu_tier")) {
+              if (!command_line->HasSwitch(switches::kFingerprintGpuTier)) {
+                command_line->AppendSwitchASCII(switches::kFingerprintGpuTier, *tier);
+              }
+            }
+          }
+          }  // namespace
+          """
+                  text = insert_once(
+                      text,
+                      "bool ChromeMainDelegate::BasicStartupComplete(",
+                      helper_fn + "\nbool ChromeMainDelegate::BasicStartupComplete(",
+                      after=False,
+                  )
+                  text = text.replace(
+                      "bool ChromeMainDelegate::BasicStartupComplete(\nbool ChromeMainDelegate::BasicStartupComplete(",
+                      "bool ChromeMainDelegate::BasicStartupComplete(",
+                      1,
+                  )
+
+                  m = re.search(r"bool ChromeMainDelegate::BasicStartupComplete\([^)]*\)\s*\{", text)
+                  if not m:
+                      raise RuntimeError("Could not find BasicStartupComplete body")
+                  pos = m.end()
+                  text = (
+                      text[:pos]
+                      + "\n  v_chromium_init_fingerprint_json(base::CommandLine::ForCurrentProcess());\n"
+                      + text[pos:]
+                  )
+                  cmd_path.write_text(text, encoding="utf-8")
+
+
+          def write_gpu_fingerprint_files(src: Path):
+              webgl_dir = src / "third_party" / "blink" / "renderer" / "modules" / "webgl"
+              h_file = webgl_dir / "gpu_fingerprint.h"
+              cc_file = webgl_dir / "gpu_fingerprint.cc"
+              gn_file = webgl_dir / "BUILD.gn"
+
+              h_code = """#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
+          #define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
+
+          #include <cstdint>
+          #include <string>
+          #include <vector>
+
+          namespace blink {
+
+          enum class GpuTier {
+            kLow,
+            kMid,
+            kHigh,
+          };
+
+          struct WebGLShaderPrecisionSpec {
+            int range_min;
+            int range_max;
+            int precision;
+          };
+
+          struct WebGLHardwareProfile {
+            uint32_t seed;
+            GpuTier tier;
+            std::string unmasked_vendor;
+            std::string unmasked_renderer;
+
+            int max_texture_size;
+            int max_renderbuffer_size;
+            int max_cube_map_texture_size;
+            int max_3d_texture_size;
+            int max_array_texture_layers;
+            int max_vertex_uniform_vectors;
+            int max_fragment_uniform_vectors;
+            int max_varying_vectors;
+            int max_vertex_attribs;
+            int max_texture_image_units;
+            int max_vertex_texture_image_units;
+            int max_combined_texture_image_units;
+            int max_samples;
+            int max_color_attachments;
+            int max_draw_buffers;
+
+            int max_viewport_dim_x;
+            int max_viewport_dim_y;
+            float aliased_line_width_min;
+            float aliased_line_width_max;
+            float aliased_point_size_min;
+            float aliased_point_size_max;
+            float max_texture_max_anisotropy;
+          };
+
+          const WebGLHardwareProfile& GetActiveWebGLHardwareProfile();
+          bool IsWebGLFingerprintEnabled();
+          WebGLShaderPrecisionSpec GetSpoofedShaderPrecision(unsigned int shader_type,
+                                                             unsigned int precision_type);
+          std::vector<std::string> FilterSupportedWebGLExtensions(
+              const std::vector<std::string>& raw_extensions);
+          void SimulateWebGLRenderDelay(uint32_t work_units, bool is_readback);
+
+          }  // namespace blink
+
+          #endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_GPU_FINGERPRINT_H_
+          """
+
+              cc_code = """#include "third_party/blink/renderer/modules/webgl/gpu_fingerprint.h"
+
+          #include <algorithm>
+          #include <cmath>
+
+          #include "base/command_line.h"
+          #include "base/strings/string_number_conversions.h"
+          #include "base/strings/string_util.h"
+          #include "base/threading/platform_thread.h"
+          #include "base/time/time.h"
+          #include "components/ungoogled/ungoogled_switches.h"
+
+          namespace blink {
+
+          namespace {
+
+          WebGLHardwareProfile BuildHardwareProfileFromCommandLine() {
+            const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+            uint32_t seed = 0;
+            if (cmd && cmd->HasSwitch(switches::kFingerprint)) {
+              uint64_t parsed = 0;
+              if (base::StringToUint64(cmd->GetSwitchValueASCII(switches::kFingerprint), &parsed)) {
+                seed = static_cast<uint32_t>(parsed & 0x7FFFFFFF);
+              }
+            }
+
+            std::string vendor;
+            std::string renderer;
+            std::string tier_str;
+
+            if (cmd) {
+              if (cmd->HasSwitch(switches::kFingerprintGpuVendor)) {
+                vendor = cmd->GetSwitchValueASCII(switches::kFingerprintGpuVendor);
+              }
+              if (cmd->HasSwitch(switches::kFingerprintGpuRenderer)) {
+                renderer = cmd->GetSwitchValueASCII(switches::kFingerprintGpuRenderer);
+              }
+              if (cmd->HasSwitch(switches::kFingerprintGpuTier)) {
+                tier_str = base::ToLowerASCII(cmd->GetSwitchValueASCII(switches::kFingerprintGpuTier));
+              }
+            }
+
+            if (vendor.empty() || renderer.empty()) {
+              switch (seed % 4) {
+                case 0:
+                  vendor = "Google Inc. (NVIDIA)";
+                  renderer = "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)";
+                  if (tier_str.empty()) tier_str = "high";
+                  break;
+                case 1:
+                  vendor = "Google Inc. (NVIDIA)";
+                  renderer = "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002182) Direct3D11 vs_5_0 ps_5_0, D3D11)";
+                  if (tier_str.empty()) tier_str = "mid";
+                  break;
+                case 2:
+                  vendor = "Google Inc. (AMD)";
+                  renderer = "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)";
+                  if (tier_str.empty()) tier_str = "high";
+                  break;
+                default:
+                  vendor = "Google Inc. (Intel)";
+                  renderer = "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)";
+                  if (tier_str.empty()) tier_str = "low";
+                  break;
+              }
+            }
+
+            GpuTier tier = GpuTier::kMid;
+            if (tier_str == "low" || renderer.find("Intel") != std::string::npos) {
+              tier = GpuTier::kLow;
+            } else if (tier_str == "high" || renderer.find("RTX") != std::string::npos ||
+                       renderer.find("RX 6600") != std::string::npos) {
+              tier = GpuTier::kHigh;
+            }
+
+            WebGLHardwareProfile p{};
+            p.seed = seed;
+            p.tier = tier;
+            p.unmasked_vendor = vendor;
+            p.unmasked_renderer = renderer;
+
+            p.max_texture_size = 16384;
+            p.max_renderbuffer_size = 16384;
+            p.max_cube_map_texture_size = 16384;
+            p.max_3d_texture_size = 2048;
+            p.max_array_texture_layers = 2048;
+            p.max_vertex_uniform_vectors = 4096;
+            p.max_fragment_uniform_vectors = 1024;
+            p.max_varying_vectors = 30;
+            p.max_vertex_attribs = 16;
+            p.max_texture_image_units = 16;
+            p.max_vertex_texture_image_units = 16;
+            p.max_combined_texture_image_units = 32;
+            p.max_samples = (tier == GpuTier::kLow) ? 4 : 8;
+            p.max_color_attachments = 8;
+            p.max_draw_buffers = 8;
+
+            p.max_viewport_dim_x = 32767;
+            p.max_viewport_dim_y = 32767;
+            p.aliased_line_width_min = 1.0f;
+            p.aliased_line_width_max = 1.0f;
+            p.aliased_point_size_min = 1.0f;
+            p.aliased_point_size_max = 1024.0f;
+            p.max_texture_max_anisotropy = 16.0f;
+
+            return p;
+          }
+
+          }  // namespace
+
+          bool IsWebGLFingerprintEnabled() {
+            const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+            return cmd && (cmd->HasSwitch(switches::kFingerprint) ||
+                           cmd->HasSwitch(switches::kFingerprintGpuRenderer));
+          }
+
+          const WebGLHardwareProfile& GetActiveWebGLHardwareProfile() {
+            static const WebGLHardwareProfile kProfile = BuildHardwareProfileFromCommandLine();
+            return kProfile;
+          }
+
+          WebGLShaderPrecisionSpec GetSpoofedShaderPrecision(unsigned int shader_type,
+                                                             unsigned int precision_type) {
+            (void)shader_type;
+            switch (precision_type) {
+              case 0x8DF0:  // LOW_FLOAT
+              case 0x8DF1:  // MEDIUM_FLOAT
+              case 0x8DF2:  // HIGH_FLOAT
+                return {127, 127, 23};
+              case 0x8DF3:  // LOW_INT
+              case 0x8DF4:  // MEDIUM_INT
+              case 0x8DF5:  // HIGH_INT
+                return {31, 30, 0};
+              default:
+                return {127, 127, 23};
+            }
+          }
+
+          std::vector<std::string> FilterSupportedWebGLExtensions(
+              const std::vector<std::string>& raw_extensions) {
+            std::vector<std::string> out;
+            out.reserve(raw_extensions.size() + 4);
+            bool has_debug_renderer = false;
+            bool has_anisotropy = false;
+
+            for (const auto& ext : raw_extensions) {
+              if (ext.find("swiftshader") != std::string::npos ||
+                  ext.find("MESA") != std::string::npos) {
+                continue;
+              }
+              if (ext == "WEBGL_debug_renderer_info") has_debug_renderer = true;
+              if (ext == "EXT_texture_filter_anisotropic") has_anisotropy = true;
+              out.push_back(ext);
+            }
+
+            if (!has_debug_renderer) {
+              out.push_back("WEBGL_debug_renderer_info");
+            }
+            if (!has_anisotropy) {
+              out.push_back("EXT_texture_filter_anisotropic");
+            }
+            return out;
+          }
+
+          void SimulateWebGLRenderDelay(uint32_t work_units, bool is_readback) {
+            if (!IsWebGLFingerprintEnabled()) {
+              return;
+            }
+            const auto& profile = GetActiveWebGLHardwareProfile();
+            uint32_t hash = profile.seed ^ (work_units * 2654435761u);
+            uint32_t jitter_us = (hash % 180);
+
+            uint32_t base_us = 0;
+            switch (profile.tier) {
+              case GpuTier::kHigh:
+                base_us = is_readback ? 220 : 45;
+                break;
+              case GpuTier::kMid:
+                base_us = is_readback ? 480 : 110;
+                break;
+              case GpuTier::kLow:
+                base_us = is_readback ? 950 : 260;
+                break;
+            }
+
+            uint32_t scaled_us = std::min<uint32_t>(work_units / 512, 1200);
+            uint32_t total_us = base_us + scaled_us + jitter_us;
+            if (total_us >= 150) {
+              base::PlatformThread::Sleep(base::Microseconds(total_us));
+            }
+          }
+
+          }  // namespace blink
+          """
+
+              h_file.write_text(h_code, encoding="utf-8")
+              cc_file.write_text(cc_code, encoding="utf-8")
+
+              gn_text = gn_file.read_text(encoding="utf-8")
+              if '"gpu_fingerprint.cc",' not in gn_text:
+                  gn_text = insert_once(
+                      gn_text,
+                      '"webgl_rendering_context_base.cc",',
+                      '\n    "gpu_fingerprint.cc",\n    "gpu_fingerprint.h",',
+                      after=True,
+                  )
+                  gn_file.write_text(gn_text, encoding="utf-8")
+
+
+          def patch_webgl_rendering_context_base(src: Path):
+              webgl_cc = (
+                  src
+                  / "third_party"
+                  / "blink"
+                  / "renderer"
+                  / "modules"
+                  / "webgl"
+                  / "webgl_rendering_context_base.cc"
+              )
+              text = webgl_cc.read_text(encoding="utf-8")
+
+              if '#include "third_party/blink/renderer/modules/webgl/gpu_fingerprint.h"' not in text:
+                  text = insert_once(
+                      text,
+                      '#include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"',
+                      '\n#include "third_party/blink/renderer/modules/webgl/gpu_fingerprint.h"',
+                      after=True,
+                  )
+
+              gp_sig = re.search(
+                  r"ScriptValue\s+WebGLRenderingContextBase::getParameter\s*\(\s*ScriptState\*\s+script_state\s*,\s*GLenum\s+pname\s*\)\s*\{",
+                  text,
+              )
+              if gp_sig and "GetActiveWebGLHardwareProfile()" not in text:
+                  gp_hook = """
+            if (IsWebGLFingerprintEnabled()) {
+              const auto& fp = GetActiveWebGLHardwareProfile();
+              switch (pname) {
+                case 0x9245:  // UNMASKED_VENDOR_WEBGL
+                  return WebGLAny(script_state, String::FromUTF8(fp.unmasked_vendor));
+                case 0x9246:  // UNMASKED_RENDERER_WEBGL
+                  return WebGLAny(script_state, String::FromUTF8(fp.unmasked_renderer));
+                case GL_MAX_TEXTURE_SIZE:
+                  return WebGLAny(script_state, fp.max_texture_size);
+                case GL_MAX_RENDERBUFFER_SIZE:
+                  return WebGLAny(script_state, fp.max_renderbuffer_size);
+                case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
+                  return WebGLAny(script_state, fp.max_cube_map_texture_size);
+                case 0x8073:  // GL_MAX_3D_TEXTURE_SIZE
+                  return WebGLAny(script_state, fp.max_3d_texture_size);
+                case 0x88FF:  // GL_MAX_ARRAY_TEXTURE_LAYERS
+                  return WebGLAny(script_state, fp.max_array_texture_layers);
+                case GL_MAX_VERTEX_UNIFORM_VECTORS:
+                  return WebGLAny(script_state, fp.max_vertex_uniform_vectors);
+                case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
+                  return WebGLAny(script_state, fp.max_fragment_uniform_vectors);
+                case GL_MAX_VARYING_VECTORS:
+                  return WebGLAny(script_state, fp.max_varying_vectors);
+                case GL_MAX_VERTEX_ATTRIBS:
+                  return WebGLAny(script_state, fp.max_vertex_attribs);
+                case GL_MAX_TEXTURE_IMAGE_UNITS:
+                  return WebGLAny(script_state, fp.max_texture_image_units);
+                case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
+                  return WebGLAny(script_state, fp.max_vertex_texture_image_units);
+                case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS:
+                  return WebGLAny(script_state, fp.max_combined_texture_image_units);
+                case 0x8D57:  // GL_MAX_SAMPLES
+                  return WebGLAny(script_state, fp.max_samples);
+                case 0x8CDF:  // GL_MAX_COLOR_ATTACHMENTS
+                  return WebGLAny(script_state, fp.max_color_attachments);
+                case 0x8824:  // GL_MAX_DRAW_BUFFERS
+                  return WebGLAny(script_state, fp.max_draw_buffers);
+                case 0x84FF:  // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+                  return WebGLAny(script_state, fp.max_texture_max_anisotropy);
+                case GL_MAX_VIEWPORT_DIMS: {
+                  int32_t dims[2] = {fp.max_viewport_dim_x, fp.max_viewport_dim_y};
+                  return WebGLAny(script_state, DOMInt32Array::Create(dims, 2));
+                }
+                case GL_ALIASED_LINE_WIDTH_RANGE: {
+                  float range[2] = {fp.aliased_line_width_min, fp.aliased_line_width_max};
+                  return WebGLAny(script_state, DOMFloat32Array::Create(range, 2));
+                }
+                case GL_ALIASED_POINT_SIZE_RANGE: {
+                  float range[2] = {fp.aliased_point_size_min, fp.aliased_point_size_max};
+                  return WebGLAny(script_state, DOMFloat32Array::Create(range, 2));
+                }
+                default:
+                  break;
+              }
+            }
+          """
+                  text = text[: gp_sig.end()] + gp_hook + text[gp_sig.end() :]
+
+              sp_sig = re.search(
+                  r"WebGLShaderPrecisionFormat\*\s+WebGLRenderingContextBase::getShaderPrecisionFormat\s*\(\s*GLenum\s+shadertype\s*,\s*GLenum\s+precisiontype\s*\)\s*\{",
+                  text,
+              )
+              if sp_sig and "GetSpoofedShaderPrecision(" not in text:
+                  sp_hook = """
+            if (IsWebGLFingerprintEnabled() && !isContextLost()) {
+              auto spec = GetSpoofedShaderPrecision(shadertype, precisiontype);
+              return MakeGarbageCollected<WebGLShaderPrecisionFormat>(
+                  spec.range_min, spec.range_max, spec.precision);
+            }
+          """
+                  text = text[: sp_sig.end()] + sp_hook + text[sp_sig.end() :]
+
+              ext_sig = re.search(
+                  r"std::optional<Vector<String>>\s+WebGLRenderingContextBase::getSupportedExtensions\s*\(\s*\)\s*\{",
+                  text,
+              )
+              if ext_sig and "FilterSupportedWebGLExtensions(" not in text:
+                  ext_hook = """
+            if (IsWebGLFingerprintEnabled() && !isContextLost()) {
+              Vector<String> result;
+              std::vector<std::string> raw;
+              for (const auto& ext : extensions_) {
+                if (ext->enabled) {
+                  raw.push_back(ext->name.Utf8());
+                }
+              }
+              for (const auto& clean_ext : FilterSupportedWebGLExtensions(raw)) {
+                result.push_back(String::FromUTF8(clean_ext));
+              }
+              return result;
+            }
+          """
+                  text = text[: ext_sig.end()] + ext_hook + text[ext_sig.end() :]
+
+              da_sig = re.search(
+                  r"void\s+WebGLRenderingContextBase::drawArrays\s*\(\s*GLenum\s+mode\s*,\s*GLint\s+first\s*,\s*GLsizei\s+count\s*\)\s*\{",
+                  text,
+              )
+              if da_sig and "SimulateWebGLRenderDelay(" not in text:
+                  text = (
+                      text[: da_sig.end()]
+                      + "\n  SimulateWebGLRenderDelay(static_cast<uint32_t>(count > 0 ? count : 1), false);\n"
+                      + text[da_sig.end() :]
+                  )
+
+              de_sig = re.search(
+                  r"void\s+WebGLRenderingContextBase::drawElements\s*\(\s*GLenum\s+mode\s*,\s*GLsizei\s+count\s*,\s*GLenum\s+type\s*,\s*int64_t\s+offset\s*\)\s*\{",
+                  text,
+              )
+              if de_sig:
+                  text = (
+                      text[: de_sig.end()]
+                      + "\n  SimulateWebGLRenderDelay(static_cast<uint32_t>(count > 0 ? count : 1), false);\n"
+                      + text[de_sig.end() :]
+                  )
+
+              rp_sig = re.search(
+                  r"void\s+WebGLRenderingContextBase::ReadPixelsHelper\s*\([^)]*\)\s*\{",
+                  text,
+              )
+              if rp_sig:
+                  text = (
+                      text[: rp_sig.end()]
+                      + "\n  SimulateWebGLRenderDelay(static_cast<uint32_t>(width * height), true);\n"
+                      + text[rp_sig.end() :]
+                  )
+
+              webgl_cc.write_text(text, encoding="utf-8")
+
+
+          def main():
+              src = resolve_chromium_src()
+              print(f"[inject_fp_json] Chromium source root resolved: {src}")
+              patch_ungoogled_switches(src)
+              patch_render_process_host(src)
+              patch_chrome_main_delegate(src)
+              write_gpu_fingerprint_files(src)
+              patch_webgl_rendering_context_base(src)
+              print("[inject_fp_json] All C++ antidetect patches injected successfully.")
+
+
+          if __name__ == "__main__":
+              main()
+          '@
+          # Strip the 10-space YAML indentation from the here-string before writing
+          $cleanPython = ($injectorCode -split "`r?`n" | ForEach-Object {
+            if ($_.Length -ge 10 -and $_.Substring(0, 10) -eq "          ") {
+              $_.Substring(10)
+            } else {
+              $_
+            }
+          }) -join "`n"
+          Set-Content -Path "uc-windows\inject_fp_json.py" -Value $cleanPython -Encoding UTF8
+
           $buildPyPath = "uc-windows\build.py"
           $buildPy = Get-Content -Path $buildPyPath -Raw -Encoding UTF8
           if ($buildPy -notmatch "inject_fp_json\.py") {
             $hookCode = @"
-    import subprocess as _sp
-    from pathlib import Path as _Path
-    _injector_script = _Path(__file__).resolve().parent / 'inject_fp_json.py'
-    _sp.run([sys.executable, str(_injector_script)], check=True)
-    _run_build_process('out\\Default\\gn.exe'
-"@
-            $buildPy = $buildPy -replace "_run_build_process\('out\\\\Default\\\\gn\.exe'", $hookCode
+              import subprocess as _sp
+              from pathlib import Path as _Path
+              _injector_script = _Path(__file__).resolve().parent / 'inject_fp_json.py'
+              _sp.run([sys.executable, str(_injector_script)], check=True)
+              _run_build_process('out\\Default\\gn.exe'
+          "@
+            $cleanHook = ($hookCode -split "`r?`n" | ForEach-Object {
+              if ($_.Length -ge 10 -and $_.Substring(0, 10) -eq "          ") {
+                $_.Substring(10)
+              } else {
+                $_
+              }
+            }) -join "`n"
+            $buildPy = $buildPy -replace "_run_build_process\('out\\\\Default\\\\gn\.exe'", $cleanHook
             Set-Content -Path $buildPyPath -Value $buildPy -Encoding UTF8
           }
 
