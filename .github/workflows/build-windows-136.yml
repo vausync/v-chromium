@@ -39,6 +39,17 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Setup sccache for Fast Incremental Builds
+        uses: mozilla-actions/sccache-action@v0.0.6
+
+      - name: Restore Compilation Cache
+        uses: actions/cache@v4
+        with:
+          path: D:\sccache
+          key: win-x64-chromium-136-${{ github.run_id }}
+          restore-keys: |
+            win-x64-chromium-136-
+
       - name: Pre-install httplib2 into Python & Staging depot_tools
         shell: pwsh
         run: |
@@ -60,7 +71,7 @@ jobs:
               }
           }
 
-      - name: Merge Fingerprint Patches & Configure Build Flags
+      - name: Merge Fingerprint Patches & Configure Fast Build Flags
         shell: pwsh
         run: |
           $fpDir = "$PWD\fingerprint-chromium"
@@ -90,21 +101,40 @@ jobs:
               Add-Content -Path $ucSeriesPath -Value $fpSeries
           }
 
+          # Bo sung co toi uu toc do build toi da cho Windows x64 & kich hoat sccache
           $fastBuildFlags = @(
               "",
-              "# --- Fast Build Flags (Windows x64) ---",
+              "# --- Ultra Fast Build Flags (Windows x64) ---",
+              "cc_wrapper = `"sccache`"",
               "symbol_level = 0",
               "blink_symbol_level = 0",
-              "enable_nacl = false"
+              "v8_symbol_level = 0",
+              "enable_nacl = false",
+              "use_thin_lto = false",
+              "chrome_pgo_phase = 0",
+              "enable_reporting = false",
+              "enable_hangout_services_extension = false",
+              "build_dawn_tests = false",
+              "enable_rust = false"
           )
           Add-Content -Path $flagsFile.FullName -Value $fastBuildFlags
 
       - name: Download Chromium Source & Build
         working-directory: uc-windows
         shell: cmd
+        env:
+          SCCACHE_DIR: D:\sccache
+          SCCACHE_CACHE_SIZE: 15G
         run: |
           if exist build\src rmdir /s /q build\src
           python build.py
+
+      - name: Save Compilation Cache (Even on Timeout/Failure)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: D:\sccache
+          key: win-x64-chromium-136-${{ github.run_id }}
 
       - name: Package Output
         working-directory: uc-windows
