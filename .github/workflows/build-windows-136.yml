@@ -1,4 +1,4 @@
-name: Build Windows x64 Chromium 136
+name: Build Windows x64 Chromium 136 (Clean)
 
 on:
   workflow_dispatch:
@@ -20,11 +20,6 @@ jobs:
           Remove-Item -Path "C:\hostedtoolcache\windows\go*" -Recurse -Force -ErrorAction SilentlyContinue
           Write-Host "Free space after cleanup:"
           Get-PSDrive D, C | Select-Object Name, @{N="FreeGB";E={[math]::Round($_.Free/1GB,2)}}
-
-      - name: Checkout v-chromium (build-136)
-        uses: actions/checkout@v4
-        with:
-          path: fingerprint-chromium
 
       - name: Checkout ungoogled-chromium-windows (136.0.7103.113)
         uses: actions/checkout@v4
@@ -71,336 +66,19 @@ jobs:
               }
           }
 
-      - name: Merge Fingerprint Patches, Inject Switches & JSON Loader
+      - name: Configure GN Build Flags (Clean Chromium)
         shell: pwsh
         run: |
-          $fpDir = "$PWD\fingerprint-chromium"
           $ucRoot = "$PWD\uc-windows"
+          $flagsFile = Join-Path $ucRoot "ungoogled-chromium\flags.gn"
 
-          $flagsFile = Get-ChildItem -Path $ucRoot -Filter "flags.gn" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $flagsFile) {
-              throw "Khong tim thay flags.gn trong uc-windows."
+          if (-not (Test-Path $flagsFile)) {
+              throw "Khong tim thay GN flags file: $flagsFile"
           }
-
-          $ucCoreDir = $flagsFile.Directory.FullName
-          $ucPatchesDir = Join-Path $ucCoreDir "patches"
-          Write-Host "Da tim thay thu muc loi ungoogled-chromium tai: $ucCoreDir"
-
-          if (-not (Test-Path $ucPatchesDir)) {
-              New-Item -ItemType Directory -Path $ucPatchesDir -Force | Out-Null
-          }
-
-          Copy-Item -Path "$fpDir\patches\*" -Destination $ucPatchesDir -Recurse -Force
-
-          $fpSeriesPath = Join-Path $fpDir "patches\series"
-          $ucSeriesPath = Join-Path $ucPatchesDir "series"
-          if (Test-Path $fpSeriesPath) {
-              $existingSeries = if (Test-Path $ucSeriesPath) { Get-Content $ucSeriesPath } else { @() }
-              $fpSeries = Get-Content $fpSeriesPath | Where-Object { $_ -and -not $_.StartsWith("#") -and ($existingSeries -notcontains $_) }
-              Add-Content -Path $ucSeriesPath -Value "`n# --- Fingerprint Patches ---"
-              Add-Content -Path $ucSeriesPath -Value $fpSeries
-          }
-
-          $injectScript = @'
-          from pathlib import Path
-
-          # 1. ungoogled_switches.cc
-          sw_cc = Path("build/src/components/ungoogled/ungoogled_switches.cc")
-          if sw_cc.exists():
-              t = sw_cc.read_text(encoding="utf-8")
-              if "kFingerprintGpuTier" not in t:
-                  t = t.replace(
-                      "}  // namespace switches",
-                      'const char kFingerprintGpuTier[] = "fingerprint-gpu-tier";\n'
-                      'const char kFingerprintScreen[] = "fingerprint-screen";\n'
-                      '}  // namespace switches',
-                      1
-                  )
-                  sw_cc.write_text(t, encoding="utf-8")
-                  print("Da chen switches vao ungoogled_switches.cc")
-
-          # 2. ungoogled_switches.h
-          sw_h = Path("build/src/components/ungoogled/ungoogled_switches.h")
-          if sw_h.exists():
-              t = sw_h.read_text(encoding="utf-8")
-              if "kFingerprintGpuTier" not in t:
-                  t = t.replace(
-                      "extern const char kFingerprintPlatformVersion[];",
-                      "extern const char kFingerprintPlatformVersion[];\n"
-                      "COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintGpuTier[];\n"
-                      "COMPONENT_EXPORT(UNGOOGLED) extern const char kFingerprintScreen[];",
-                      1
-                  )
-                  sw_h.write_text(t, encoding="utf-8")
-                  print("Da chen switches vao ungoogled_switches.h")
-
-          # 3. render_process_host_impl.cc
-          rph_cc = Path("build/src/content/browser/renderer_host/render_process_host_impl.cc")
-          if rph_cc.exists():
-              t = rph_cc.read_text(encoding="utf-8")
-              if "kFingerprintGpuTier" not in t:
-                  t = t.replace(
-                      "switches::kFingerprintPlatformVersion,",
-                      "switches::kFingerprintPlatformVersion,\n"
-                      "      switches::kFingerprintGpuTier,\n"
-                      "      switches::kFingerprintScreen,",
-                      1
-                  )
-                  rph_cc.write_text(t, encoding="utf-8")
-                  print("Da chen switches vao render_process_host_impl.cc")
-
-          # 4. gpu_fingerprint.h & gpu_fingerprint.cc
-          gp_h = Path("build/src/third_party/blink/renderer/modules/webgl/gpu_fingerprint.h")
-          if gp_h.exists():
-              gt = gp_h.read_text(encoding="utf-8")
-              if "GetWebGLIntParameterOverride" not in gt:
-                  gt = gt.replace("#include <string>", "#include <string>\n#include <cstdint>", 1)
-                  gt = gt.replace(
-                      "}  // namespace blink",
-                      "int64_t GetWebGLIntParameterOverride(unsigned int pname, int64_t native_value);\n"
-                      "float GetWebGLFloatParameterOverride(unsigned int pname, float native_value);\n"
-                      "bool IsWebGLExtensionAllowedForFingerprint(const std::string& ext_name);\n"
-                      "int GetWebGLReadbackDelayMicroseconds();\n"
-                      "}  // namespace blink",
-                      1
-                  )
-                  gp_h.write_text(gt, encoding="utf-8")
-                  print("Da cap nhat gpu_fingerprint.h")
-
-          gp_cc = Path("build/src/third_party/blink/renderer/modules/webgl/gpu_fingerprint.cc")
-          if gp_cc.exists():
-              gc = gp_cc.read_text(encoding="utf-8")
-              if "GetWebGLIntParameterOverride" not in gc:
-                  gc = gc.replace(
-                      '#include "base/command_line.h"',
-                      '#include <cmath>\n#include "base/command_line.h"\n#include "base/strings/string_util.h"',
-                      1
-                  )
-                  extra_fns = """
-          int64_t GetWebGLIntParameterOverride(unsigned int pname, int64_t native_value) {
-            const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-            if (!command_line->HasSwitch(switches::kFingerprint))
-              return -1;
-
-            std::string renderer = base::ToLowerASCII(GetGLRendererStringForFingerprint());
-            bool is_intel = renderer.find("intel") != std::string::npos;
-            bool is_amd = renderer.find("amd") != std::string::npos || renderer.find("radeon") != std::string::npos;
-
-            switch (pname) {
-              case 0x0D33: return 16384;
-              case 0x84E8: return 16384;
-              case 0x851C: return 16384;
-              case 0x8073: return is_intel ? 2048 : 4096;
-              case 0x88FF: return 2048;
-              case 0x8DFB: return is_amd ? 4096 : 4095;
-              case 0x8DFD: return is_amd ? 4096 : 1024;
-              case 0x8DFC: return 30;
-              case 0x8869: return 16;
-              case 0x8872: return 16;
-              case 0x8B4C: return 16;
-              case 0x8B4D: return 32;
-              case 0x8D57: return is_intel ? 8 : 16;
-              default: return -1;
-            }
-          }
-
-          float GetWebGLFloatParameterOverride(unsigned int pname, float native_value) {
-            const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-            if (!command_line->HasSwitch(switches::kFingerprint))
-              return NAN;
-            if (pname == 0x84FF) return 16.0f;
-            return NAN;
-          }
-
-          bool IsWebGLExtensionAllowedForFingerprint(const std::string& ext_name) {
-            return true;
-          }
-
-          int GetWebGLReadbackDelayMicroseconds() {
-            const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-            if (!command_line->HasSwitch(switches::kFingerprint))
-              return 0;
-            uint32_t seed = 0;
-            base::StringToUint(command_line->GetSwitchValueASCII(switches::kFingerprint), &seed);
-            std::string tier = command_line->HasSwitch(switches::kFingerprintGpuTier)
-                                   ? base::ToLowerASCII(command_line->GetSwitchValueASCII(switches::kFingerprintGpuTier))
-                                   : "mid";
-            int jitter = static_cast<int>(seed % 180);
-            if (tier == "low") return 950 + jitter;
-            if (tier == "high") return 120 + (jitter / 2);
-            return 380 + jitter;
-          }
-          """
-                  gc = gc.replace("}  // namespace blink", extra_fns + "\n}  // namespace blink", 1)
-                  gp_cc.write_text(gc, encoding="utf-8")
-                  print("Da cap nhat gpu_fingerprint.cc")
-
-          # 5. chrome_main_delegate.cc (doc/tao <user-data-dir>/fingerprint.json)
-          delegate_cc = Path("build/src/chrome/app/chrome_main_delegate.cc")
-          if delegate_cc.exists():
-              text = delegate_cc.read_text(encoding="utf-8")
-              if "fingerprint.json" not in text:
-                  inc_target = '#include "components/ungoogled/ungoogled_switches.h"'
-                  inc_add = (
-                      '#include "base/json/json_reader.h"\n'
-                      '#include "base/json/json_writer.h"\n'
-                      '#include "base/rand_util.h"\n'
-                      '#include "base/strings/string_number_conversions.h"\n'
-                      '#include "chrome/common/chrome_switches.h"\n'
-                      '#include "components/ungoogled/ungoogled_switches.h"'
-                  )
-                  if inc_target in text:
-                      text = text.replace(inc_target, inc_add, 1)
-                  else:
-                      text = inc_add + "\n" + text
-
-                  anchor = "base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();"
-                  cpp_block = """base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-            if (command_line && !command_line->HasSwitch("type")) {
-              base::FilePath user_data_dir = command_line->GetSwitchValuePath(switches::kUserDataDir);
-              if (!user_data_dir.empty()) {
-                if (!base::DirectoryExists(user_data_dir)) {
-                  base::CreateDirectory(user_data_dir);
-                }
-                base::FilePath fp_json_path = user_data_dir.Append(FILE_PATH_LITERAL("fingerprint.json"));
-                base::Value::Dict fp_dict;
-                bool loaded = false;
-                if (base::PathExists(fp_json_path)) {
-                  std::string json_content;
-                  if (base::ReadFileToString(fp_json_path, &json_content)) {
-                    std::optional<base::Value> parsed = base::JSONReader::Read(json_content);
-                    if (parsed && parsed->is_dict()) {
-                      fp_dict = std::move(*parsed).TakeDict();
-                      loaded = true;
-                    }
-                  }
-                }
-                if (!loaded) {
-                  uint32_t seed = static_cast<uint32_t>(base::RandUint64() & 0x7FFFFFFF);
-                  if (seed == 0) seed = 104729;
-                  const int kCores[] = {4, 6, 8, 12, 16};
-                  int cores = kCores[seed % 5];
-                  const char* kScreens[] = {"1920x1080", "2560x1440", "1366x768", "1600x900"};
-                  const char* screen = kScreens[(seed >> 3) % 4];
-                  const char* kTiers[] = {"mid", "high", "high", "mid"};
-                  const char* tier = kTiers[(seed >> 5) % 4];
-                  const char* kVendors[] = {"Google Inc. (NVIDIA)", "Google Inc. (AMD)", "Google Inc. (Intel)"};
-                  const char* kRenderers[] = {
-                      "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-                      "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti (0x00002182) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-                      "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-                      "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)"
-                  };
-                  size_t gpu_idx = (seed >> 7) % 4;
-                  const char* vendor = (gpu_idx <= 1) ? kVendors[0] : (gpu_idx == 2 ? kVendors[1] : kVendors[2]);
-                  fp_dict.Set("seed", static_cast<int>(seed));
-                  fp_dict.Set("platform", "windows");
-                  fp_dict.Set("platformVersion", "15.0.0");
-                  fp_dict.Set("brand", "Chrome");
-                  fp_dict.Set("brandVersion", "136.0.7103.113");
-                  fp_dict.Set("hardwareConcurrency", cores);
-                  fp_dict.Set("deviceMemory", cores >= 8 ? 8 : 4);
-                  fp_dict.Set("screen", screen);
-                  fp_dict.Set("gpuVendor", vendor);
-                  fp_dict.Set("gpuRenderer", kRenderers[gpu_idx]);
-                  fp_dict.Set("gpuTier", tier);
-                  fp_dict.Set("timezone", "Asia/Ho_Chi_Minh");
-                  fp_dict.Set("language", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7");
-                  std::string serialized;
-                  if (base::JSONWriter::WriteWithOptions(fp_dict, base::JSONWriter::OPTIONS_PRETTY_PRINT, &serialized)) {
-                    base::WriteFile(fp_json_path, serialized);
-                  }
-                }
-                auto apply_val = [&](const char* key, const char* sw) {
-                  if (command_line->HasSwitch(sw)) return;
-                  if (const std::string* s = fp_dict.FindString(key)) {
-                    if (!s->empty()) command_line->AppendSwitchASCII(sw, *s);
-                  } else if (std::optional<int> v = fp_dict.FindInt(key)) {
-                    command_line->AppendSwitchASCII(sw, base::NumberToString(*v));
-                  }
-                };
-                apply_val("seed", switches::kFingerprint);
-                apply_val("platform", switches::kFingerprintPlatform);
-                apply_val("platformVersion", switches::kFingerprintPlatformVersion);
-                apply_val("brand", switches::kFingerprintBrand);
-                apply_val("brandVersion", switches::kFingerprintBrandVersion);
-                apply_val("hardwareConcurrency", switches::kFingerprintHardwareConcurrency);
-                apply_val("gpuVendor", switches::kFingerprintGpuVendor);
-                apply_val("gpuRenderer", switches::kFingerprintGpuRenderer);
-                apply_val("gpuTier", switches::kFingerprintGpuTier);
-                apply_val("screen", switches::kFingerprintScreen);
-                apply_val("timezone", switches::kFingerprintTimezone);
-              }
-            }"""
-                  if anchor in text:
-                      text = text.replace(anchor, cpp_block, 1)
-                      delegate_cc.write_text(text, encoding="utf-8")
-                      print("Da chen thanh cong logic fingerprint.json vao chrome_main_delegate.cc")
-
-          # 6. webgl_rendering_context_base.cc
-          webgl_cc = Path("build/src/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc")
-          if webgl_cc.exists():
-              wt = webgl_cc.read_text(encoding="utf-8")
-              if "GetWebGLIntParameterOverride" not in wt:
-                  wt = wt.replace(
-                      '#include "base/task/single_thread_task_runner.h"',
-                      '#include "base/task/single_thread_task_runner.h"\n#include "base/threading/platform_thread.h"',
-                      1
-                  )
-                  param_anchor = 'return WebGLAny(script_state, String(GetGLVendorStringForFingerprint()));'
-                  param_hook = '''return WebGLAny(script_state, String(GetGLVendorStringForFingerprint()));
-                }
-                SynthesizeGLError(
-                    GL_INVALID_ENUM, "getParameter",
-                    "invalid parameter name, WEBGL_debug_renderer_info not enabled");
-                return ScriptValue::CreateNull(script_state->GetIsolate());
-              case GL_MAX_TEXTURE_SIZE:
-              case GL_MAX_RENDERBUFFER_SIZE:
-              case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
-              case GL_MAX_3D_TEXTURE_SIZE:
-              case GL_MAX_VERTEX_UNIFORM_VECTORS:
-              case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
-              case GL_MAX_VARYING_VECTORS:
-              case GL_MAX_VERTEX_ATTRIBS:
-              case GL_MAX_TEXTURE_IMAGE_UNITS:
-              case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
-              case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: {
-                int64_t override_val = GetWebGLIntParameterOverride(pname, 0);
-                if (override_val > 0)
-                  return WebGLAny(script_state, static_cast<int>(override_val));
-                break;
-              }
-              default:
-                break;
-            }
-            if (false) {'''
-                  if param_anchor in wt:
-                      wt = wt.replace(param_anchor, param_hook, 1)
-
-                  read_anchor = 'StaticBitmapImage::ShuffleSubchannelColorData(data, image_info, 0, 0);'
-                  read_hook = '''if (data != nullptr && width > 0 && height > 0) {
-                  StaticBitmapImage::ShuffleSubchannelColorData(data, image_info, 0, 0);
-                }
-                int delay_us = GetWebGLReadbackDelayMicroseconds();
-                if (delay_us > 0) {
-                  base::PlatformThread::Sleep(base::Microseconds(delay_us));
-                }'''
-                  if read_anchor in wt:
-                      wt = wt.replace(read_anchor, read_hook, 1)
-
-                  webgl_cc.write_text(wt, encoding="utf-8")
-                  print("Da chen thanh cong WebGL parameters & timing vao webgl_rendering_context_base.cc")
-          '@
-          Set-Content -Path "$ucRoot\inject_fp_json.py" -Value $injectScript -Encoding UTF8
-
-          $buildPy = "$ucRoot\build.py"
-          $buildContent = Get-Content $buildPy -Raw
-          $buildContent = $buildContent.Replace("_run_build_process('out\\Default\\gn.exe'", "subprocess.run([sys.executable, 'inject_fp_json.py'], check=True)`n    _run_build_process('out\\Default\\gn.exe'")
-          Set-Content -Path $buildPy -Value $buildContent -Encoding UTF8
 
           $fastBuildFlags = @(
               "",
-              "# --- Ultra Fast Build Flags (Windows x64) ---",
+              "# --- Build Flags (Windows x64) ---",
               "cc_wrapper = `"sccache`"",
               "symbol_level = 0",
               "blink_symbol_level = 0",
@@ -413,7 +91,9 @@ jobs:
               "build_dawn_tests = false",
               "enable_rust = false"
           )
-          Add-Content -Path $flagsFile.FullName -Value $fastBuildFlags
+
+          Add-Content -Path $flagsFile -Value $fastBuildFlags
+          Write-Host "GN flags appended to $flagsFile"
 
       - name: Download Chromium Source & Build
         working-directory: uc-windows
@@ -450,6 +130,6 @@ jobs:
       - name: Upload Windows Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: v-chromium-136.0.7103.113-windows-x64
+          name: ungoogled-chromium-136.0.7103.113-windows-x64-clean
           path: uc-windows/build/*.zip
           retention-days: 7
