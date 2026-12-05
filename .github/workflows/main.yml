@@ -1,0 +1,215 @@
+name: Build Fingerprint Chromium Win10 x64 (Self-Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chromium_version:
+        description: "Chromium version"
+        required: true
+        default: "136.0.7103.113"
+        type: string
+      ungoogled_tag:
+        description: "ungoogled-chromium-windows tag"
+        required: true
+        default: "136.0.7103.113-1"
+        type: string
+      build_chromedriver:
+        description: "Also build hardened chromedriver.exe (for Selenium)"
+        required: false
+        default: true
+        type: boolean
+      clean_build:
+        description: "Clean out/Default before building"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  CHROMIUM_VERSION: ${{ inputs.chromium_version || '136.0.7103.113' }}
+  UNGOOGLED_TAG: ${{ inputs.ungoogled_tag || '136.0.7103.113-1' }}
+  SCCACHE_DIR: C:\chromium_sccache
+  SCCACHE_CACHE_SIZE: "30G"
+  DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
+  GYP_MSVS_VERSION: "2022"
+
+jobs:
+  build-win64:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check environment & free disk space
+        shell: pwsh
+        run: |
+          $drive = (Get-Location).Drive
+          $freeGB = [math]::Round($drive.Free / 1GB, 2)
+          Write-Host "Free space on $($drive.Name): $freeGB GB"
+          if ($freeGB -lt 140) {
+            Write-Warning "Recommended free space is >= 150 GB for Windows Chromium builds."
+          }
+          New-Item -ItemType Directory -Force -Path $env:SCCACHE_DIR | Out-Null
+
+      - name: Fetch ungoogled-chromium-windows & Chromium source
+        shell: pwsh
+        run: |
+          if (Test-Path uc-win) { Remove-Item -Recurse -Force uc-win }
+          git clone --depth 1 --branch $env:UNGOOGLED_TAG --recurse-submodules `
+            https://github.com/ungoogled-software/ungoogled-chromium-windows.git uc-win
+
+          if (-not (Test-Path "build\src\BUILD.gn")) {
+            New-Item -ItemType Directory -Force -Path build\src | Out-Null
+            $tarName = "chromium-$env:CHROMIUM_VERSION.tar.xz"
+            $url = "https://commondatastorage.googleapis.com/chromium-browser-official/$tarName"
+            if (Get-Command aria2c -ErrorAction SilentlyContinue) {
+              aria2c -x 16 -s 16 -o $tarName $url
+            } else {
+              curl.exe -L -o $tarName $url
+            }
+            tar -xf $tarName -C build\src --strip-components=1
+            Remove-Item -Force $tarName
+          }
+
+      - name: Overlay fingerprint patches & apply
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "uc-win\ungoogled-chromium\patches\extra\fingerprint" | Out-Null
+          Copy-Item -Recurse -Force "patches\extra\fingerprint\*" "uc-win\ungoogled-chromium\patches\extra\fingerprint\"
+
+          $fpSeries = Get-Content "patches\series" | Where-Object { $_ -match "^extra/fingerprint/" }
+          $winSeriesPath = "uc-win\ungoogled-chromium\patches\series"
+          $winSeries = Get-Content $winSeriesPath
+          $merged = $winSeries + $fpSeries | Select-Object -Unique
+          Set-Content -Path $winSeriesPath -Value $merged -Encoding UTF8
+
+          python uc-win\ungoogled-chromium\utils\prune_binaries.py build\src uc-win\ungoogled-chromium\pruning.list
+          python uc-win\ungoogled-chromium\utils\patches.py apply build\src uc-win\ungoogled-chromium\patches
+          python uc-win\ungoogled-chromium\utils\patches.py apply build\src uc-win\patches
+          python uc-win\ungoogled-chromium\utils\domain_substitution.py apply `
+            -r uc-win\ungoogled-chromium\domain_regex.list `
+            -f uc-win\ungoogled-chromium\domain_substitution.list `
+            build\src
+
+      - name: Harden automation & chromedriver stealth
+        shell: pwsh
+        run: |
+          # 1. Remove $cdc_ / cdc_adoQpoasnfa76pfcZLmcfl_ signature in chromedriver
+          $cdcDir = "build\src\chrome\test\chromedriver"
+          if (Test-Path $cdcDir) {
+            $randToken = -join ((65..90) + (97..122) | Get-Random -Count 22 | ForEach-Object { [char]$_ })
+            Get-ChildItem -Path $cdcDir -Recurse -Include *.js,*.cc,*.h | ForEach-Object {
+              $content = Get-Content $_.FullName -Raw
+              if ($content -match "cdc_adoQpoasnfa76pfcZLmcfl_") {
+                $content = $content -replace "cdc_adoQpoasnfa76pfcZLmcfl_", ($randToken + "_")
+                Set-Content -Path $_.FullName -Value $content -NoNewline -Encoding UTF8
+                Write-Host "Patched cdc_ token in $($_.FullName)"
+              }
+            }
+          }
+
+          # 2. Disable --enable-automation infobar ("Chrome is being controlled by automated test software")
+          $infobarFile = "build\src\chrome\browser\ui\startup\automation_infobar_delegate.cc"
+          if (Test-Path $infobarFile) {
+            $ib = Get-Content $infobarFile -Raw
+            $ib = $ib -replace "(void AutomationInfoBarDelegate::Create\([^)]*\)\s*\{)", "`$1`r`n  return;"
+            Set-Content -Path $infobarFile -Value $ib -NoNewline -Encoding UTF8
+            Write-Host "Disabled AutomationInfoBarDelegate::Create"
+          }
+
+          # 3. Prevent --enable-automation from enabling AutomationControlled in Blink
+          $rtFile = "build\src\content\child\runtime_features.cc"
+          if (Test-Path $rtFile) {
+            $rt = Get-Content $rtFile -Raw
+            $rt = $rt -replace "WebRuntimeFeatures::EnableAutomationControlled\(\s*true\s*\)", "WebRuntimeFeatures::EnableAutomationControlled(false)"
+            Set-Content -Path $rtFile -Value $rt -NoNewline -Encoding UTF8
+            Write-Host "Disabled EnableAutomationControlled in runtime_features.cc"
+          }
+
+      - name: Configure GN args (Win10 x64, <6h optimized)
+        shell: pwsh
+        run: |
+          if (${{ inputs.clean_build }} -and (Test-Path "build\src\out\Default")) {
+            Remove-Item -Recurse -Force "build\src\out\Default"
+          }
+          New-Item -ItemType Directory -Force -Path "build\src\out\Default" | Out-Null
+
+          $flags = Get-Content "uc-win\ungoogled-chromium\flags.gn"
+          $winFlags = Get-Content "uc-win\flags.windows.gn" -ErrorAction SilentlyContinue
+          $extraFlags = @(
+            'target_os = "win"'
+            'target_cpu = "x64"'
+            'is_debug = false'
+            'is_official_build = false'
+            'is_component_build = false'
+            'symbol_level = 0'
+            'blink_symbol_level = 0'
+            'v8_symbol_level = 0'
+            'enable_nacl = false'
+            'use_thin_lto = false'
+            'proprietary_codecs = true'
+            'ffmpeg_branding = "Chrome"'
+          )
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            $extraFlags += 'cc_wrapper = "sccache"'
+          }
+
+          ($flags + $winFlags + $extraFlags) | Set-Content -Path "build\src\out\Default\args.gn" -Encoding UTF8
+
+          Push-Location build\src
+          gn gen out\Default
+          Pop-Location
+
+      - name: Build Chromium Win64
+        shell: pwsh
+        run: |
+          Push-Location build\src
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --zero-stats
+          }
+          $targets = @("chrome")
+          if (${{ inputs.build_chromedriver }}) {
+            $targets += "chromedriver"
+          }
+          autoninja -C out\Default @targets
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --show-stats
+          }
+          Pop-Location
+
+      - name: Package portable Win10 x64 ZIP
+        shell: pwsh
+        run: |
+          $distDir = "dist\fingerprint-chromium-$env:CHROMIUM_VERSION-win64"
+          New-Item -ItemType Directory -Force -Path "$distDir\locales" | Out-Null
+          $out = "build\src\out\Default"
+
+          $files = @(
+            "chrome.exe", "chrome.dll", "chrome_elf.dll", "chrome_proxy.exe",
+            "chrome_pwa_launcher.exe", "icudtl.dat", "resources.pak",
+            "chrome_100_percent.pak", "chrome_200_percent.pak",
+            "v8_context_snapshot.bin", "d3dcompiler_47.dll",
+            "libEGL.dll", "libGLESv2.dll", "vk_swiftshader.dll",
+            "vk_swiftshader_icd.json", "vulkan-1.dll"
+          )
+          if (${{ inputs.build_chromedriver }}) {
+            $files += "chromedriver.exe"
+          }
+
+          foreach ($f in $files) {
+            if (Test-Path "$out\$f") {
+              Copy-Item "$out\$f" "$distDir\" -Force
+            }
+          }
+          Copy-Item "$out\locales\*.pak" "$distDir\locales\" -Force
+
+          $zipPath = "dist\fingerprint-chromium-$env:CHROMIUM_VERSION-win64.zip"
+          Compress-Archive -Path "$distDir\*" -DestinationPath $zipPath -Force
+
+      - name: Upload Win10 x64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fingerprint-chromium-${{ env.CHROMIUM_VERSION }}-win64
+          path: dist/fingerprint-chromium-${{ env.CHROMIUM_VERSION }}-win64.zip
+          retention-days: 14
